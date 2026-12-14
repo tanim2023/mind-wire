@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Mind-wire</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="login">
+  <canvas id="bg" aria-hidden="true"></canvas>
+  <form id="f" autocomplete="on">
+    <span class="logo big"></span>
+    <h1>Mind-wire</h1>
+    <p>Sign in to your agent.</p>
+    <input id="pw" type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required aria-label="Password">
+    <button class="btn" id="go" type="submit">Sign in</button>
+    <div class="err" id="err" role="alert"></div>
+    <div class="cap">single user · this browser stays signed in for 30 days</div>
+  </form>
+</div>
+<script>
+(function () {
+  var theme = localStorage.getItem('theme');
+  if (theme) document.documentElement.dataset.theme = theme;
+  var f = document.getElementById('f'), pw = document.getElementById('pw'), err = document.getElementById('err'), go = document.getElementById('go');
+  fetch('/api/auth').then(function (r) { return r.json(); }).then(function (a) { if (a.signed_in) location.replace('/'); }).catch(function () {});
+  f.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    go.disabled = true; err.textContent = '';
+    fetch('/api/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({password: pw.value})}).then(function (r) {
+      if (r.ok) return location.replace('/');
+      return r.text().then(function (t) {
+        err.textContent = t.trim() || 'Could not sign in.'; go.disabled = false; pw.select();
+        f.classList.remove('shake'); void f.offsetWidth; f.classList.add('shake');
+      });
+    }).catch(function () { err.textContent = 'The agent is not reachable.'; go.disabled = false; });
+  });
+
+  // a quiet drifting network behind the form; it leans towards the pointer
+  var c = document.getElementById('bg'), g = c.getContext('2d'), W = 0, H = 0, P = [], mx = -1e4, my = -1e4;
+  var still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function size() {
+    var d = devicePixelRatio || 1; W = innerWidth; H = innerHeight; c.width = W * d; c.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
+    var n = Math.min(70, Math.round(W * H / 22000)); P = [];
+    for (var i = 0; i < n; i++) P.push({x: Math.random() * W, y: Math.random() * H, vx: (Math.random() - .5) * .25, vy: (Math.random() - .5) * .25, r: 1.5 + Math.random() * 2});
+  }
+  function frame() {
+    var s = getComputedStyle(document.documentElement), line = s.getPropertyValue('--baseline').trim(), dot = s.getPropertyValue('--accent').trim();
+    g.clearRect(0, 0, W, H);
+    for (var i = 0; i < P.length; i++) {
+      var p = P[i]; p.x += p.vx; p.y += p.vy;
+      if (p.x < 0 || p.x > W) p.vx = -p.vx; if (p.y < 0 || p.y > H) p.vy = -p.vy;
+      var dx = mx - p.x, dy = my - p.y, d = Math.sqrt(dx * dx + dy * dy);
+      if (d < 180) { p.x += dx / d * .35; p.y += dy / d * .35; }
+      for (var j = i + 1; j < P.length; j++) {
+        var q = P[j], ex = p.x - q.x, ey = p.y - q.y, e2 = ex * ex + ey * ey;
+        if (e2 < 16900) { g.globalAlpha = (1 - e2 / 16900) * .5; g.strokeStyle = line; g.lineWidth = 1; g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke(); }
+      }
+      g.globalAlpha = d < 180 ? .9 : .45; g.fillStyle = dot; g.beginPath(); g.arc(p.x, p.y, p.r, 0, 6.283); g.fill();
+    }
+    g.globalAlpha = 1;
+    if (!still) requestAnimationFrame(frame);
+  }
+  addEventListener('resize', function () { size(); if (still) frame(); });
+  addEventListener('pointermove', function (e) { mx = e.clientX; my = e.clientY; });
+  size(); frame();
+})();
+</script>
+</body>
+</html>

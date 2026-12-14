@@ -1,0 +1,15 @@
+# built program and packages
+/mindwire/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+# downloaded by build.sh
+/lib-ladybug/
+/lbext/*.lbug_extension
+# yours: settings, keys, memory, files
+/config.json
+/data/
+/workspace/
+*.log
