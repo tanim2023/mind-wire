@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mind-wire Agent</title>
 <link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234fc3ff'/%3E%3Cstop offset='1' stop-color='%23a08bff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='16' cy='16' r='13' fill='url(%23g)'/%3E%3Ccircle cx='12' cy='11' r='4' fill='%23fff' opacity='.55'/%3E%3C/svg%3E">
 </head>
 <body x-data="app()" @keydown.window="onKey($event)">
 
@@ -14,8 +15,9 @@
   <div class="brand" :title="busy ? 'The agent is working' : mw.active ? 'Mind-wire is re-thinking' : 'Idle'"><span class="core" :class="busy ? 'work' : mw.active ? 'mw' : ''"></span><span>Mind-wire</span></div>
   <nav class="nav" x-ref="nav">
     <span class="navglow" x-ref="navglow"></span>
-    <template x-for="t in ['Chat','Tasks','Memory','Activity','Raw','Settings']">
-      <button :class="tab===t && 'on'" @click="go(t)" x-text="t"></button>
+    <template x-for="(t, i) in tabs" :key="t.t">
+      <button :class="tab===t.t && 'on'" @click="go(t.t)" :title="t.t + '  (Alt+' + (i + 1) + ')'" :aria-current="tab===t.t ? 'page' : null">
+        <svg viewBox="0 0 24 24" x-html="t.i"></svg><span x-text="t.t"></span></button>
     </template>
   </nav>
   <div class="pill" :class="mw.active && 'live'" :title="(mw.text ? mw.text + ' — ' : '') + 'click to watch mind-wire'" @click="mwShow()">
@@ -47,6 +49,7 @@
       <button class="btn ghost sm" :class="autoRead && 'on'" x-show="canSpeak()" x-cloak @click="toggleAutoRead()" :title="autoRead ? 'New answers are read aloud. Click to turn off' : 'Read each new answer aloud'"><svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg><span x-text="autoRead ? 'Reading' : 'Read aloud'"></span></button>
       <button class="btn ghost sm" :class="showSide && 'on'" @click="toggleSide()" title="Show the memories used and written for an answer"><svg viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.3 8.2l2.6 7.6M16.6 8.1l-3.4 7.7M8.5 6.8l7-.6"/></svg>Memory</button>
     </div>
+    <div class="dropzone" x-show="dragging" x-cloak><div><svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"/></svg><b>Drop to attach</b><span>Images, audio, video or documents</span></div></div>
     <div class="feed" x-ref="feed" @scroll.passive="feedScroll($event)">
       <button class="older" x-show="hist.more && chat.length" @click="loadOlder()" :disabled="hist.busy" x-text="hist.busy ? 'Loading…' : 'Show earlier messages'"></button>
       <div class="empty" x-show="!chat.length">
@@ -60,8 +63,9 @@
           </template>
         </div>
       </div>
-      <template x-for="m in chat" :key="m.key">
+      <template x-for="(m, i) in chat" :key="m.key">
         <div class="msg" :class="m.role">
+          <div class="daysep" x-show="daySep(i)"><span x-text="daySep(i)"></span></div>
           <template x-if="m.role==='user'">
             <div>
               <div class="bubble" x-show="m.content" x-text="m.content"></div>
@@ -118,6 +122,7 @@
                   </template>
                   <span x-show="m.ctx.length > 6" x-text="'+' + (m.ctx.length - 6)"></span>
                   <span x-show="m.stats" x-text="m.stats"></span>
+                  <span x-show="m.at && !m.pending" x-text="clock(m.at)" :title="when(m.at)"></span>
                   <span style="flex:1"></span>
                   <button class="lnk" :class="say.key===m.key && 'on'" x-show="canSpeak() && !m.pending && m.content" @click="readAloud(m)" :title="say.key===m.key ? 'Stop' : 'Read this answer aloud'" x-text="say.key===m.key ? (say.loading ? 'making audio…' : '■ stop') : '▶ listen'"></button>
                   <button class="lnk" x-show="!m.pending && m.content" @click="copy(m.content, $el)">copy</button>
@@ -182,8 +187,13 @@
     <p class="sub">At the chosen time the agent wakes up in a fresh context with this note, does what it says and sends you the answer here and on Telegram. The agent sets these itself too: just ask "remind me tomorrow at 9 to…"</p>
     <div class="row">
       <input placeholder="Title" x-model="sched.title" style="flex:1;min-width:180px">
-      <input type="datetime-local" x-model="sched.run_at">
+      <input type="datetime-local" x-model="sched.run_at" title="When the agent wakes up for it">
       <select x-model="sched.repeat_minutes"><option value="0">Once</option><option value="15">Every 15 minutes</option><option value="60">Every hour</option><option value="1440">Every day</option><option value="10080">Every week</option></select>
+    </div>
+    <div class="quick"><span class="small muted">When</span>
+      <template x-for="q in [['hour','In 1 hour'],['evening','This evening 18:00'],['tomorrow','Tomorrow 9:00'],['monday','Monday 9:00']]" :key="q[0]">
+        <button class="chip check" type="button" @click="quickTime(q[0])" x-text="q[1]"></button></template>
+      <span class="small muted" x-show="sched.run_at" x-text="'· ' + ago(sched.run_at)"></span>
     </div>
     <div class="row" style="margin-top:8px" x-show="+sched.repeat_minutes">
       <label class="small muted">Stop after <input type="number" min="1" placeholder="no limit" x-model="sched.times" style="width:100px"> times</label>
@@ -194,13 +204,13 @@
   </div>
   <div class="card">
     <h2>Reminders</h2>
-    <p class="muted" x-show="!schedules.length">No reminders.</p>
+    <p class="muted" x-show="!schedules.length">No reminders yet. Add one above, or ask the agent: "remind me on Friday at 5 to…"</p>
     <div class="overflow"><table x-show="schedules.length">
       <tr><th>Task</th><th>Next run</th><th>Repeats</th><th class="n">Times run</th><th>Last run</th><th>By</th><th></th></tr>
       <template x-for="s in schedules" :key="s.id"><tr>
         <td><b x-text="s.title"></b> <span class="tag" x-show="!s.enabled" x-text="(s.max_runs && s.fired >= s.max_runs) || (s.until && new Date(s.until) < new Date()) || (!s.repeat_minutes && s.runs) ? 'finished' : (s.repeat_minutes ? 'paused' : 'off')"></span>
           <div class="small muted" x-text="s.prompt.slice(0,200)"></div></td>
-        <td class="small" x-text="s.enabled ? when(s.next_run) : '–'"></td>
+        <td class="small" style="white-space:nowrap"><span x-text="s.enabled ? ago(s.next_run) : '–'"></span><div class="muted" x-show="s.enabled" x-text="when(s.next_run)"></div></td>
         <td class="small" x-text="repeatText(s.repeat_minutes) + limits(s)"></td>
         <td class="n" x-text="s.runs"></td>
         <td class="small"><a href="#" x-show="s.last_run_id" @click.prevent="openRun(s.last_run_id)" x-text="when(s.last_run)"></a></td>
@@ -222,23 +232,30 @@
     <button class="btn" @click="newNode()">New memory</button>
   </div>
   <div class="card" x-show="memView==='list'">
-    <div class="row" style="margin-bottom:10px">
-      <input style="flex:1" placeholder="Search memory by meaning or keywords…" x-model="memQ" @keydown.enter="loadMem(1)" @search="loadMem(1)" type="search">
+    <div class="searchrow">
+      <label class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>
+        <input placeholder="Search memory by meaning or keywords…" x-model="memQ" @keydown.enter="loadMem(1)" @search="loadMem(1)" type="search"></label>
       <button class="btn ghost" @click="loadMem(1)">Search</button>
     </div>
-    <div class="pager top" x-show="mem.length"><span class="info" x-text="(memPg.q ? 'Matches for \u201c' + memPg.q + '\u201d: ' : 'Memories ') + pageInfo(memPg, mem.length)"></span></div>
-    <table>
-      <template x-for="n in mem" :key="n.id"><tr class="click" @click="openNode(n.id)">
-        <td class="n muted" x-text="'#'+n.id"></td>
-        <td><span class="tag" x-text="n.kind"></span> <b x-text="n.title"></b>
-          <span class="tag warn" x-show="n.status!=='active'" x-text="n.status"></span>
-          <span class="tag" x-show="n.review && n.review!=='done'" x-text="n.review==='pending' ? 'mind-wire is reviewing' : 'unchecked'"></span>
-          <div class="small muted" x-text="n.body.slice(0,180)"></div></td>
-        <td class="small muted" style="white-space:nowrap" x-text="'by ' + (n.created_by==='user' ? 'you' : n.created_by)"></td>
-        <td class="small muted" style="white-space:nowrap" x-text="when(n.updated_at)"></td>
-      </tr></template>
-    </table>
-    <p class="muted" x-show="!mem.length && !memPg.busy">No memories found.</p>
+    <div class="kinds" x-show="memKinds.length > 1">
+      <button class="kchip" :class="!memKind && 'on'" @click="memKind && memFilter('')">All <i x-text="num(memAll())"></i></button>
+      <template x-for="k in memKinds" :key="k.kind"><button class="kchip" :class="memKind===k.kind && 'on'" @click="memFilter(k.kind)"><span x-text="k.kind"></span> <i x-text="num(k.n)"></i></button></template>
+    </div>
+    <div class="pager head" x-show="mem.length"><span class="info" x-text="(memPg.q ? 'Matches for \u201c' + memPg.q + '\u201d' + (memKind ? ' among ' + memKind : '') + ': ' : (memKind ? memKind + ' · ' : 'Memories ')) + pageInfo(memPg, mem.length)"></span></div>
+    <div class="memlist">
+      <template x-for="n in mem" :key="n.id"><button class="memrow" type="button" @click="openNode(n.id)" :class="n.status!=='active' && 'old'">
+        <span class="who" :class="'by-' + n.created_by" :title="'Written by ' + (n.created_by==='user' ? 'you' : n.created_by)"></span>
+        <span class="mtxt">
+          <span class="mtitle"><b x-text="n.title"></b>
+            <span class="tag" x-text="n.kind"></span>
+            <span class="tag warn" x-show="n.status!=='active'" x-text="n.status"></span>
+            <span class="tag" x-show="n.review && n.review!=='done'" x-text="n.review==='pending' ? 'mind-wire is reviewing' : 'unchecked'"></span></span>
+          <span class="mbody" x-text="n.body"></span>
+        </span>
+        <span class="mmeta"><span x-text="ago(n.updated_at)" :title="when(n.updated_at)"></span><span x-text="'#' + n.id + ' · ' + (n.created_by==='user' ? 'you' : n.created_by)"></span></span>
+      </button></template>
+    </div>
+    <p class="muted" x-show="!mem.length && !memPg.busy && memPg.loaded" x-text="memPg.q || memKind ? 'Nothing matches. Try other words, or another kind.' : 'No memories yet. Tell the agent something worth remembering.'"></p>
     <div class="pager" x-show="memPg.page > 1 || memPg.more" :class="memPg.busy && 'busy'">
       <span class="info" x-text="pageInfo(memPg, mem.length)"></span>
       <button class="btn ghost sm" :disabled="memPg.page <= 1 || memPg.busy" @click="turn('mem', 1, $el)" title="First page">«</button>
@@ -364,17 +381,23 @@
       </select>
       <button class="btn ghost sm" @click="loadRuns(1)">Refresh</button>
     </div>
-    <div class="overflow"><table>
-      <tr><th>#</th><th>When</th><th>Channel</th><th>Prompt</th><th class="n">Time</th><th class="n">Model calls</th><th class="n">Context</th><th class="n">Tokens in</th><th class="n">From cache</th><th class="n">Tokens out</th><th class="n">Cost</th><th class="n">Tools</th><th class="n">Failed</th><th class="n">Recalled / written</th><th></th></tr>
+    <div class="overflow"><table class="runs">
+      <tr><th></th><th>#</th><th>When</th><th>Prompt</th><th class="n">Time</th><th class="n" title="Model calls">Calls</th><th class="n" title="Tokens in the starting context">Context</th><th class="n" title="Tokens in → out, all calls">Tokens in → out</th><th class="n" title="Input tokens read from the provider's cache">Cache</th><th class="n">Cost</th><th class="n" title="Tool calls, and how many failed">Tools</th><th class="n" title="Memories recalled / written">Memory</th></tr>
       <template x-for="r in runs" :key="r.id"><tr class="click" @click="openRun(r.id)">
-        <td x-text="r.id"></td><td class="small" x-text="when(r.started_at)"></td><td><span class="tag" x-text="r.channel"></span></td>
-        <td x-text="r.prompt.slice(0,80)"></td><td class="n" x-text="dur(r.duration_ms)"></td><td class="n" x-text="r.llm_calls"></td>
-        <td class="n" x-text="num(r.context_tokens)"></td><td class="n" x-text="num(r.prompt_tokens)"></td><td class="n" x-text="num(r.cached_tokens)"></td><td class="n" x-text="num(r.completion_tokens)"></td><td class="n" x-text="money(r.cost)"></td>
-        <td class="n" x-text="r.tool_calls"></td><td class="n" x-text="r.tool_errors"></td><td class="n" x-text="r.ctx_nodes + ' / ' + r.mem_writes"></td>
-        <td><span class="tag" :class="{ok:r.status==='done', bad:r.status==='error'||r.status==='interrupted', warn:r.status==='running'||r.status==='stopped'}" x-text="r.status"></span></td>
+        <td class="st"><i class="sdot" :class="r.status" :title="r.status + (r.error ? ': ' + r.error : '')"></i></td>
+        <td class="n muted" x-text="r.id"></td>
+        <td class="when" x-text="ago(r.started_at)" :title="when(r.started_at)"></td>
+        <td class="prompt"><span class="tag" x-text="r.channel"></span> <span x-text="tidy(r.prompt, r.channel).replace(/\s+/g, ' ')" :title="r.prompt"></span></td>
+        <td class="n" x-text="dur(r.duration_ms)"></td><td class="n" x-text="r.llm_calls"></td>
+        <td class="n" x-text="num(r.context_tokens)"></td>
+        <td class="n"><span x-text="num(r.prompt_tokens)"></span> <span class="muted">→</span> <span x-text="num(r.completion_tokens)"></span></td>
+        <td class="n muted" x-text="pct(r.cached_tokens, r.prompt_tokens)"></td>
+        <td class="n" x-text="money(r.cost)"></td>
+        <td class="n"><span x-text="r.tool_calls"></span><span class="badtext" x-show="r.tool_errors" x-text="' · ' + r.tool_errors + ' ✗'"></span></td>
+        <td class="n" x-text="r.ctx_nodes + ' / ' + r.mem_writes"></td>
       </tr></template>
     </table></div>
-    <p class="muted" x-show="!runs.length && !runPg.busy">No runs yet.</p>
+    <p class="muted" x-show="!runs.length && !runPg.busy && runPg.loaded">No runs yet.</p>
     <div class="pager" x-show="runPg.page > 1 || runPg.more" :class="runPg.busy && 'busy'">
       <span class="info" x-text="pageInfo(runPg, runs.length)"></span>
       <button class="btn ghost sm" :disabled="runPg.page <= 1 || runPg.busy" @click="turn('runs', 1, $el)" title="First page">«</button>
@@ -407,7 +430,7 @@
     <div x-show="run.run.error"><h3>Error</h3><pre class="raw" x-text="run.run.error"></pre></div>
     <h3>Steps</h3>
     <template x-for="s in run.steps.filter(x => x.role !== 'user')" :key="s.id">
-      <div class="step" :class="{tool:s.role==='tool', fail:!s.ok}">
+      <div class="step" :class="{toolstep:s.role==='tool', fail:!s.ok}">
         <template x-if="s.role==='assistant'"><div>
           <div class="small muted"><b x-text="s.is_final ? 'Final answer' : 'Model'"></b> · <span x-text="dur(s.duration_ms)"></span> · <span x-text="num(s.prompt_tokens) + ' in / ' + num(s.completion_tokens) + ' out'"></span></div>
           <details x-show="s.thinking"><summary class="small muted">Thinking</summary><pre class="raw" x-text="s.thinking"></pre></details>
@@ -490,13 +513,16 @@
 </section>
 
 <!-- ================= SETTINGS ================= -->
-<section class="page" x-show="tab==='Settings'" x-cloak>
-  <template x-if="settings"><div>
-    <div class="card">
+<section class="page settings" x-show="tab==='Settings'" x-cloak>
+  <nav class="secnav" x-show="settings">
+    <template x-for="s in secs" :key="s[0]"><a :href="'#/settings'" :class="sec===s[0] && 'on'" @click.prevent="secGo(s[0])" x-text="s[1]"></a></template>
+  </nav>
+  <template x-if="settings"><div class="secbody">
+    <div class="card" id="s-health">
       <div class="row"><h2 style="margin:0;flex:1">Health</h2>
         <button class="btn ghost sm" @click="loadHealth()" :disabled="!health" x-text="health ? 'Check again' : 'Checking…'"></button></div>
       <p class="sub">Everything the agent needs outside its own program.</p>
-      <table x-show="health">
+      <table class="health" x-show="health">
         <template x-for="(h,i) in (health || [])" :key="i"><tr>
           <td style="white-space:nowrap;width:1%"><span class="tag" :class="h.state" x-text="h.state==='ok' ? '✓ ok' : h.state==='warn' ? '! check' : '✗ problem'"></span></td>
           <td style="white-space:nowrap;width:1%"><b x-text="h.name"></b></td><td class="small" x-text="h.detail"></td>
@@ -504,7 +530,7 @@
       </table>
     </div>
     <template x-if="setup"><div>
-    <div class="card">
+    <div class="card" id="s-apis">
       <div class="row"><span class="stepn">1</span><h2 style="margin:0;flex:1">Connect an API</h2><button class="btn sm" @click="addProvider()">Add an API</button></div>
       <p class="sub">Any OpenAI-compatible address works. Connect, then tick the models you want from it.</p>
       <template x-for="(p,pi) in setup.providers" :key="p.id">
@@ -572,7 +598,7 @@
                     <div x-show="m.type==='tts'" class="row">
                       <label class="small muted">Voice <input x-model="m.voice" style="width:180px" :list="'voices-' + p.id + '-' + m.id" :placeholder="(m.voices && m.voices[0]) || 'the usual one'" title="A voice name this model knows. Empty uses its usual voice"></label>
                       <datalist :id="'voices-' + p.id + '-' + m.id"><template x-for="v in (m.voices || [])" :key="v"><option :value="v"></option></template></datalist>
-                      <span class="small muted" x-show="m.voices && m.voices.length" x-text="m.voices.length + ' known voices: click the field to choose'"></span>
+                      <span class="small muted" x-show="m.voices && m.voices.length" x-text="(m.voices || []).length + ' known voices: click the field to choose'"></span>
                     </div>
                   </div>
                 </div>
@@ -597,7 +623,7 @@
       </template>
     </div>
 
-    <div class="card">
+    <div class="card" id="s-models">
       <div class="row"><span class="stepn">2</span><h2 style="margin:0;flex:1">Give each job a model</h2></div>
       <p class="sub">Each list shows the ticked models of the right kind, from all your APIs. Changes apply to the next message.</p>
       <div class="jobs">
@@ -653,14 +679,14 @@
     </div>
     </div></template>
 
-    <div class="card">
+    <div class="card" id="s-behaviour">
       <h2>Behaviour</h2>
       <div class="row" style="margin:6px 0 4px"><label><input type="checkbox" x-model="settings.mindwire_enabled"> Mind-wire enabled</label></div>
       <h3>Standing instructions, added to every prompt</h3>
       <textarea rows="4" x-model="settings.extra_instructions"></textarea>
       <div class="row" style="margin-top:8px"><button class="btn" @click="saveSettings()">Save</button><span class="muted small" x-text="saved"></span></div>
     </div>
-    <div class="card">
+    <div class="card" id="s-prompts">
       <h2>System prompts</h2>
       <p class="sub">The base instructions each brain starts from, exactly as they are sent. After the agent's prompt the program adds your standing instructions, the date and environment, the working state, and the recalled memories and skills; the Raw tab shows the complete message of any run. An edited prompt is used from the next message on.</p>
       <template x-if="prompts"><div>
@@ -679,7 +705,7 @@
           <span class="small oktext" x-text="promptsSaved"></span></div>
       </div></template>
     </div>
-    <div class="card">
+    <div class="card" id="s-telegram">
       <h2>Telegram</h2>
       <p class="sub">Talk to the agent from Telegram. Create a bot with @BotFather, paste its token here, then send the bot a message and approve the chat below.</p>
       <div class="row" style="margin-bottom:8px">
@@ -707,7 +733,7 @@
           <button class="btn ghost sm" @click="tgAddChat()" :disabled="!tgChat.trim()">Allow</button></div>
       </div>
     </div>
-    <div class="card">
+    <div class="card" id="s-signin">
       <h2>Sign-in</h2>
       <p class="sub" x-text="auth.password_set ? (auth.from_config ? 'A password is set in config.json. Setting one here replaces it.' : 'This page asks for a password. Changing it signs out every other browser.') : 'No password is set: anyone who can reach this page can use the agent. Set one before opening it to other machines.'"></p>
       <div class="form">
@@ -723,7 +749,7 @@
         <span class="small oktext" x-text="pw.msg"></span><span class="small badtext" x-text="pw.err"></span>
       </div>
     </div>
-    <div class="card" x-show="backups">
+    <div class="card" id="s-backups" x-show="backups">
       <template x-if="backups"><div>
         <div class="row"><h2 style="margin:0;flex:1">Backups</h2><button class="btn" @click="backupNow()" :disabled="backingUp" x-text="backingUp ? 'Backing up…' : 'Back up now'"></button></div>
         <p class="sub" x-text="'One automatic backup a day of the database and the agent\'s own tools. The newest ' + backups.keep + ' are kept in ' + backups.dir"></p>

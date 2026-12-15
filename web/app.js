@@ -2,15 +2,22 @@
 function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function md(src) {
   if (!src) return '';
-  const blocks = [];
-  let s = esc(src).replace(/```[\w-]*\n?([\s\S]*?)(?:```|$)/g, (m, c) => { blocks.push('<pre><code>' + c.replace(/\n$/, '') + '</code></pre>'); return '\n\u0000' + (blocks.length - 1) + '\u0000\n'; });
-  s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>')
+  const blocks = [], codes = [];
+  const link = (url, text) => '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + text + '</a>';
+  let s = esc(src).replace(/```([\w+#.-]*)\n?([\s\S]*?)(?:```|$)/g, (m, lang, c) => {
+    blocks.push('<div class="code">' + (lang ? '<span class="lang">' + lang + '</span>' : '') + '<button class="ccopy" type="button" title="Copy the code">copy</button><pre><code>' + c.replace(/\n$/, '') + '</code></pre></div>');
+    return '\n\u0000' + (blocks.length - 1) + '\u0000\n';
+  });
+  // inline code is set aside, so nothing inside it turns into bold, italics or links
+  s = s.replace(/`([^`\n]+)`/g, (m, c) => { codes.push('<code>' + c + '</code>'); return '\u0001' + (codes.length - 1) + '\u0001'; })
        .replace(/\*\*([^\n]+?)\*\*/g, '<b>$1</b>')
+       .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
        .replace(/(^|[\s(])\*([^*\s][^*\n]*)\*(?=[\s).,!?:;]|$)/gm, '$1<i>$2</i>')
-       .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  const out = []; let para = [], list = null, table = null;
+       .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(^|[\s(])(https?:\/\/[^\s<]*[^\s<).,!?;:])/gm, (m, text, url, pre, bare) => text ? link(url, text) : pre + link(bare, bare));
+  const out = []; let para = [], list = null, table = null, quote = null;
   const flush = () => {
     if (para.length) { out.push('<p>' + para.join('<br>') + '</p>'); para = []; }
+    if (quote) { out.push('<blockquote>' + quote.join('<br>') + '</blockquote>'); quote = null; }
     if (list) { out.push('<' + list.t + '>' + list.items.map(i => '<li>' + i + '</li>').join('') + '</' + list.t + '>'); list = null; }
     if (table) { out.push('<table>' + table.map((r, i) => '<tr>' + r.map(c => (i ? '<td>' : '<th>') + c + (i ? '</td>' : '</th>')).join('') + '</tr>').join('') + '</table>'); table = null; }
   };
@@ -18,7 +25,8 @@ function md(src) {
     let m;
     if ((m = line.match(/^\u0000(\d+)\u0000$/))) { flush(); out.push(blocks[+m[1]]); }
     else if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { flush(); out.push('<hr>'); }
-    else if ((m = line.match(/^\s*#{1,6}\s+(.*)$/))) { flush(); out.push('<h3>' + m[1] + '</h3>'); }
+    else if ((m = line.match(/^\s*(#{1,6})\s+(.*)$/))) { flush(); out.push(m[1].length < 3 ? '<h3>' + m[2] + '</h3>' : '<h4>' + m[2] + '</h4>'); }
+    else if ((m = line.match(/^\s*&gt;\s?(.*)$/))) { if (!quote) { flush(); quote = []; } quote.push(m[1]); }
     else if ((m = line.match(/^\s*[-*•]\s+(.*)$/))) { if (!list || list.t !== 'ul') { flush(); list = {t: 'ul', items: []}; } list.items.push(m[1]); }
     else if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) { if (!list || list.t !== 'ol') { flush(); list = {t: 'ol', items: []}; } list.items.push(m[1]); }
     else if (/^\s*\|.*\|\s*$/.test(line)) {
@@ -26,10 +34,10 @@ function md(src) {
       if (!/^[\s|:-]+$/.test(line)) table.push(line.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim()));
     }
     else if (!line.trim()) flush();
-    else { if (list || table) flush(); para.push(line); }
+    else { if (list || table || quote) flush(); para.push(line); }
   }
   flush();
-  return out.join('');
+  return out.join('').replace(/\u0001(\d+)\u0001/g, (m, i) => codes[+i]);
 }
 
 // JSON with colours. Every piece is HTML-escaped, so the result is safe to insert.
@@ -54,7 +62,16 @@ function app() {
   return {
     tab: 'Chat', memView: 'graph', actView: 'overview', health: null, chat: [], hist: {more: false, first: 0, busy: false}, draft: '', busy: 0, graphCount: 0, activity: [], mw: {active: false, text: ''},
     stats: null, period: 'today', runs: [], run: null, runFilter: '', mem: [], memQ: '', node: null,
-    memPg: {page: 1, size: 50, total: 0, more: false, busy: false, q: ''}, runPg: {page: 1, size: 50, total: 0, more: false, busy: false},
+    memPg: {page: 1, size: 50, total: 0, more: false, busy: false, q: ''}, memKind: '', memKinds: [], unseen: false, sec: 's-health',
+    tabs: [
+      {t: 'Chat', i: '<path d="M4 5h16v11H9l-5 4z"/>'},
+      {t: 'Tasks', i: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>'},
+      {t: 'Memory', i: '<circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.3 8.2l2.6 7.6M16.6 8.1l-3.4 7.7M8.5 6.8l7-.6"/>'},
+      {t: 'Activity', i: '<path d="M3 12h4l3-7 4 14 3-7h4"/>'},
+      {t: 'Raw', i: '<path d="M9 7l-5 5 5 5M15 7l5 5-5 5"/>'},
+      {t: 'Settings', i: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>'},
+    ],
+    secs: [['s-health', 'Health'], ['s-apis', 'APIs'], ['s-models', 'Models for each job'], ['s-behaviour', 'Behaviour'], ['s-prompts', 'System prompts'], ['s-telegram', 'Telegram'], ['s-signin', 'Sign-in'], ['s-backups', 'Backups']], runPg: {page: 1, size: 50, total: 0, more: false, busy: false},
     pending: [], uploading: false, recording: false, dragging: false,
     settings: null, saved: '', saving: false, setup: null, savedSetup: '', savedEmbed: '', schedules: [], sched: {title: '', prompt: '', run_at: '', repeat_minutes: 0, times: '', until: ''}, backups: null, backingUp: false,
     theme: localStorage.getItem('theme') || '',
@@ -109,6 +126,60 @@ function app() {
     dur(ms) { ms = ms || 0; return ms < 1000 ? ms + ' ms' : ms < 60000 ? (ms / 1000).toFixed(1) + ' s' : Math.floor(ms / 60000) + ' m ' + Math.round(ms % 60000 / 1000) + ' s'; },
     pct(a, b) { return b ? (100 * a / b).toFixed(1) + '%' : '–'; },
     when(t) { if (!t) return ''; const d = new Date(t); return isNaN(d) ? t : d.toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'}); },
+    // "5 min ago", "in 3 h", or a date when it is further away
+    ago(t) {
+      if (!t) return '';
+      const d = new Date(t); if (isNaN(d)) return t;
+      const s = (Date.now() - d) / 1000, a = Math.abs(s);
+      const v = a < 45 ? '' : a < 3600 ? Math.round(a / 60) + ' min' : a < 86400 ? Math.round(a / 3600) + ' h' : a < 6 * 86400 ? Math.round(a / 86400) + ' d' : null;
+      if (v === null) return d.toLocaleDateString([], {day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric'});
+      return !v ? (s < 0 ? 'in a moment' : 'just now') : s < 0 ? 'in ' + v : v + ' ago';
+    },
+    // a day line above the first message of each day
+    daySep(i) {
+      const at = this.chat[i] && this.chat[i].at;
+      if (!at) return '';
+      let j = i - 1; while (j >= 0 && !this.chat[j].at) j--;
+      const d = new Date(at), key = x => new Date(x).toDateString();
+      if (isNaN(d) || (j >= 0 && key(this.chat[j].at) === d.toDateString())) return '';
+      const now = new Date();
+      if (d.toDateString() === now.toDateString()) return 'Today';
+      if (d.toDateString() === new Date(now - 864e5).toDateString()) return 'Yesterday';
+      return d.toLocaleDateString([], {weekday: 'long', day: 'numeric', month: 'long', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric'});
+    },
+    quickTime(k) {
+      const d = new Date(), p = n => String(n).padStart(2, '0');
+      if (k === 'hour') d.setHours(d.getHours() + 1);
+      if (k === 'evening') { d.setHours(18, 0, 0, 0); if (d < new Date()) d.setDate(d.getDate() + 1); }
+      if (k === 'tomorrow') { d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); }
+      if (k === 'monday') { d.setDate(d.getDate() + ((8 - d.getDay()) % 7 || 7)); d.setHours(9, 0, 0, 0); }
+      this.sched.run_at = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+    },
+    secGo(id) { const el = document.getElementById(id); if (el) { this.sec = id; el.scrollIntoView({behavior: 'smooth', block: 'start'}); } },
+    secSpy() {   // the settings menu marks the section being read
+      if (this.tab !== 'Settings') return;
+      let cur = this.secs[0][0];
+      for (const [id] of this.secs) { const el = document.getElementById(id); if (el && el.offsetParent && el.getBoundingClientRect().top < 140) cur = id; }
+      if (innerHeight + scrollY >= document.documentElement.scrollHeight - 4) { const last = this.secs.filter(([id]) => { const el = document.getElementById(id); return el && el.offsetParent; }).pop(); if (last) cur = last[0]; }
+      this.sec = cur;
+    },
+    // ---------- addresses: each page and view has its own, so Back, Forward and reloading keep the place ----------
+    hashNow() {
+      const t = this.tab;
+      if (t === 'Memory') return '#/memory/' + this.memView;
+      if (t === 'Activity') return this.run ? '#/activity/run/' + this.run.run.id : '#/activity/' + this.actView;
+      if (t === 'Raw') return '#/raw' + (this.rawId ? '/' + this.rawId : '');
+      return '#/' + t.toLowerCase();
+    },
+    applyRoute(h) {
+      const [p, a, b] = (h || '').replace(/^#\/?/, '').split('/');
+      const tab = {chat: 'Chat', tasks: 'Tasks', memory: 'Memory', activity: 'Activity', raw: 'Raw', settings: 'Settings'}[p] || 'Chat';
+      if (tab === 'Activity' && a === 'run' && +b) return this.openRun(+b);
+      if (tab === 'Raw') return this.openRaw(+a || 0);
+      if (tab === 'Memory' && /^(graph|list)$/.test(a)) this.memView = a;
+      if (tab === 'Activity' && /^(overview|runs|live)$/.test(a)) this.actView = a;
+      if (tab !== this.tab || tab === 'Memory' || tab === 'Activity') this.go(tab);
+    },
     clock(t) { const d = t ? new Date(t) : new Date(); return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); },
     size(b) { return b > 1e6 ? (b / 1e6).toFixed(1) + ' MB' : Math.ceil(b / 1e3) + ' KB'; },
     repeatText(m) { return !m ? 'once' : m % 10080 === 0 ? 'every ' + (m / 10080 === 1 ? 'week' : m / 10080 + ' weeks') : m % 1440 === 0 ? 'every ' + (m / 1440 === 1 ? 'day' : m / 1440 + ' days') : m % 60 === 0 ? 'every ' + (m / 60 === 1 ? 'hour' : m / 60 + ' hours') : 'every ' + m + ' min'; },
@@ -136,6 +207,28 @@ function app() {
     // ---------- start ----------
     async init() {
       if (this.theme) document.documentElement.dataset.theme = this.theme;
+      this.$nextTick(() => {
+        this.applyRoute(location.hash);
+        let first = true, lastTab = this.tab;
+        Alpine.effect(() => {
+          const h = this.hashNow(), tab = this.tab;
+          if (location.hash !== h) {
+            if (first || (tab === lastTab && tab === 'Raw')) history.replaceState(null, '', h);   // stepping through runs does not fill the history
+            else history.pushState(null, '', h);
+          }
+          first = false; lastTab = tab;
+        });
+      });
+      addEventListener('hashchange', () => { if (location.hash !== this.hashNow()) this.applyRoute(location.hash); });
+      Alpine.effect(() => {
+        document.title = (this.busy > 0 ? '● Working · ' : this.unseen ? '✓ Answer ready · ' : this.mw.active ? '◌ Re-thinking · ' : '') + 'Mind-wire';
+      });
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) this.unseen = false; });
+      document.addEventListener('click', e => {
+        const b = e.target.closest && e.target.closest('.ccopy');
+        if (b) { const c = b.parentElement.querySelector('code'); if (c) this.copy(c.textContent, b); }
+      });
+      addEventListener('scroll', () => this.secSpy(), {passive: true});
       G = new MindGraph(this.$refs.canvas, id => this.openNode(id), true);
       M = new MindGraph(this.$refs.mcanvas, id => this.openNode(id), true);
       W = new MindGraph(this.$refs.wcanvas, id => this.openNode(id), true);
@@ -187,7 +280,7 @@ function app() {
       this.chat = []; this.hist = {more: false, first: 0, busy: false}; this.fresh = true; this.side = {run: 0, nodes: [], edges: []}; M.setData([], []);
       this.$nextTick(() => this.$refs.draft.focus());
     },
-    grow(t) { t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 200) + 'px'; },
+    grow(t) { if (!t || !t.offsetParent) return; t.style.height = 'auto';   /* a hidden box measures 0: it keeps its height */ t.style.height = Math.min(t.scrollHeight, 200) + 'px'; },
 
     // ---------- the memories of one answer ----------
     howText(h) { return {recalled: 'in the starting context', skill: 'skill in the starting context', found: 'looked up', updated: 'updated', added: 'newly added'}[h] || h; },
@@ -297,7 +390,7 @@ function app() {
             label: s.is_final ? 'Final answer' : 'Model turn' + (calls.length ? ' · calls ' + calls.map(c => c.function.name).join(', ') : ''),
             meta: this.num(s.prompt_tokens) + ' tokens in · ' + this.num(s.completion_tokens) + ' out · ' + this.dur(s.duration_ms)});
         } else if (s.role === 'tool') {
-          out.push({key: 's' + s.id, role: 'tool', cls: 'tool' + (s.ok ? '' : ' fail'), obj: {role: 'tool', tool_call_id: s.tool_call_id, name: s.tool_name, content: s.content},
+          out.push({key: 's' + s.id, role: 'tool', cls: 'toolres' + (s.ok ? '' : ' fail'), obj: {role: 'tool', tool_call_id: s.tool_call_id, name: s.tool_name, content: s.content},
             text: s.content, thinking: '', calls: [], open: s.content.length < 3000,
             label: 'Result of ' + s.tool_name + (s.ok ? '' : ' · failed'), meta: size(s.content) + ' · ' + this.dur(s.duration_ms)});
         } else {
@@ -394,6 +487,7 @@ function app() {
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target.tagName || ''));
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); this.pal.open ? this.pal.open = false : this.palOpen(); }
       else if (e.key === '/' && !typing && !this.pal.open) { e.preventDefault(); this.go('Chat'); this.$nextTick(() => this.$refs.draft.focus()); }
+      else if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); this.pal.open = false; this.go(this.tabs[+e.key - 1].t); }
     },
     palOpen() { this.pal = {open: true, q: '', i: 0, mem: [], busy: false}; this.$nextTick(() => this.$refs.palq.focus()); },
     palItems() {
@@ -613,7 +707,7 @@ function app() {
         if (down) this.scroll();
       };
       const drop = () => { if (raf) { cancelAnimationFrame(raf); raf = 0; } buf = ''; tbuf = ''; };
-      const end = () => { flush(); if (es) es.close(); m.pending = false; if (this.busy === runId) this.busy = 0; };
+      const end = () => { flush(); if (es) es.close(); if (m.pending && document.hidden) this.unseen = true; m.pending = false; if (this.busy === runId) this.busy = 0; };
       const open = () => {
       es = new EventSource('/api/run/' + runId + '/events');
       es.onopen = () => { if ((m.status || '').startsWith('Connection lost')) m.status = ''; };
@@ -644,7 +738,7 @@ function app() {
             if (e.n > 0 || e.retry) { m.content = ''; m.thinking = ''; } break;
           case 'tool_start': this.saySoon(m, m.content, 'r' + runId + '-' + (m.turn || 1)); m.steps.push({k: m.steps.length, name: e.name, label: e.label || '', state: 'run', args: e.args}); break;
           case 'tool_end': { const s = m.steps.findLast(s => s.state === 'run'); if (s) { s.name = e.name; s.label = e.label || s.label; s.state = e.ok ? 'ok' : 'bad'; s.ms = e.ms; } break; }
-          case 'done': m.content = e.answer || m.content || (e.status && e.status !== 'done' ? 'This task did not finish' + (e.error ? ': ' + e.error : '') + '.' : ''); m.status = ''; m.stats = this.statLine(e) + (e.mem_writes ? ' · ' + e.mem_writes + ' memory writes' : ''); end();
+          case 'done': m.at = m.at || new Date().toISOString(); m.content = e.answer || m.content || (e.status && e.status !== 'done' ? 'This task did not finish' + (e.error ? ': ' + e.error : '') + '.' : ''); m.status = ''; m.stats = this.statLine(e) + (e.mem_writes ? ' · ' + e.mem_writes + ' memory writes' : ''); end();
             if (e.status === 'done' && e.answer) this.saySoon(m, e.answer, 'r' + runId + '-end');
             break;
         }
@@ -698,7 +792,7 @@ function app() {
       pg.busy = true;
       try {
         const r = await this.api('/api/runs?channel=' + encodeURIComponent(this.runFilter) + '&page=' + p + '&size=' + pg.size);
-        this.runs = r.rows; Object.assign(pg, {page: r.page, total: r.total, more: r.more});
+        this.runs = r.rows; Object.assign(pg, {page: r.page, total: r.total, more: r.more, loaded: true});
       } finally { pg.busy = false; }
     },
     pageInfo(pg, n) {
@@ -718,10 +812,12 @@ function app() {
       const pg = this.memPg, p = page || pg.page, q = same ? pg.q : this.memQ.trim();
       pg.busy = true;
       try {
-        const r = await this.api('/api/memory?q=' + encodeURIComponent(q) + '&page=' + p + '&size=' + pg.size);
-        this.mem = r.rows; Object.assign(pg, {page: r.page, total: r.total, more: r.more, q});
+        const r = await this.api('/api/memory?q=' + encodeURIComponent(q) + '&kind=' + encodeURIComponent(this.memKind) + '&page=' + p + '&size=' + pg.size);
+        this.mem = r.rows; this.memKinds = r.kinds || []; Object.assign(pg, {page: r.page, total: r.total, more: r.more, q, loaded: true});
       } finally { pg.busy = false; }
     },
+    memFilter(k) { this.memKind = this.memKind === k ? '' : k; this.loadMem(1); },
+    memAll() { return this.memKinds.reduce((a, k) => a + k.n, 0); },
     memSoon() { clearTimeout(memTimer); memTimer = setTimeout(() => this.loadMem(0, true), 400); },   // many memory events arrive together during a run
     async openNode(id) { this.node = await this.api('/api/node/' + id); if (G) G.pulse(id, 'lit'); },
     newNode() { this.node = {node: {id: 0, kind: 'fact', title: '', body: '', status: 'active'}, edges: [], history: [], source: []}; },

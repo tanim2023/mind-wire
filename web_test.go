@@ -26,7 +26,7 @@ func TestListsComeInPages(t *testing.T) {
 	}
 	get := func(p, size int, where string, args ...any) page {
 		w := httptest.NewRecorder()
-		app.paged(w, p, size, `SELECT id FROM runs`, where, "id DESC", args...)
+		writeJSON(w, app.paged(p, size, `SELECT id FROM runs`, where, "id DESC", args...))
 		var out page
 		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 			t.Fatal(err, w.Body.String())

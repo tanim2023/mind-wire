@@ -200,7 +200,7 @@ tr.click { cursor:pointer; } tr.click:hover td { background:var(--surface-2); }
 .tag.warn { color:var(--text); background:color-mix(in srgb, var(--warn) 28%, transparent); }
 pre.raw { white-space:pre-wrap; word-break:break-word; margin:4px 0; font-size:12px; line-height:1.5; background:var(--surface-2); padding:10px 12px; border-radius:6px; max-height:340px; overflow:auto; }
 .step { border-left:3px solid var(--grid); padding:4px 12px; margin:10px 0; }
-.step.tool { border-color:var(--s1); } .step.fail { border-color:var(--crit); }
+.step.toolstep { border-color:var(--s1); } .step.fail { border-color:var(--crit); }
 .overflow { overflow-x:auto; }
 .form { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:10px; }
 .form label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--text-2); }
@@ -224,7 +224,7 @@ select.mini { padding:4px 8px; border-radius:5px; font:11.5px var(--mono); max-w
 .rawhead b { display:block; font-weight:650; font-variant-numeric:tabular-nums; } .rawhead span { font-size:11.5px; color:var(--text-2); }
 .rawblk { --c:var(--r-note); background:var(--surface); border:1px solid var(--border); border-left:3px solid var(--c); border-radius:8px; margin-bottom:10px; overflow:hidden; }
 .rawblk.system { --c:var(--r-system); } .rawblk.user { --c:var(--r-user); } .rawblk.assistant { --c:var(--r-assistant); }
-.rawblk.tool, .rawblk.tools { --c:var(--r-tool); } .rawblk.fail { --c:var(--crit); }
+.rawblk.toolres, .rawblk.tools { --c:var(--r-tool); } .rawblk.fail { --c:var(--crit); }
 .rawblk > summary { display:flex; align-items:center; gap:10px; padding:10px 12px 10px 14px; cursor:pointer; list-style:none; user-select:none; }
 .rawblk > summary::-webkit-details-marker { display:none; }
 .rawblk > summary::before { content:"›"; color:var(--text-2); font-size:16px; line-height:1; transition:transform .15s; width:8px; }
@@ -617,7 +617,7 @@ select.mini { border-radius:999px; background:var(--panel); }
 
 /* ---- page controls under long lists ---- */
 .pager { display:flex; align-items:center; gap:6px; margin-top:14px; padding-top:12px; border-top:1px solid var(--grid); font-size:12.5px; color:var(--text-2); flex-wrap:wrap; }
-.pager.top { margin:0 0 6px; padding:0; border:0; }
+.pager.head { margin:0 0 6px; padding:0; border:0; }
 .pager .info { margin-right:auto; font-variant-numeric:tabular-nums; }
 .pager .pg { padding:0 8px; font-variant-numeric:tabular-nums; color:var(--text); white-space:nowrap; }
 .pager .btn.sm { min-width:34px; justify-content:center; }
@@ -626,3 +626,88 @@ select.mini { border-radius:999px; background:var(--panel); }
 .card { scroll-margin-top:72px; }   /* a page turned from the bottom shows its first rows below the top bar */
 .midnote { font-size:11px; color:var(--text-2); margin-top:3px; text-align:right; }
 .bar .send.stop + .send { margin-left:6px; }
+
+/* =====================================================================================================
+   Third pass: clearer lists, a calmer chat, and pages that can be linked to.
+   ===================================================================================================== */
+
+/* ---- top bar: icons beside the page names; only the icons on small screens ---- */
+.nav button { display:inline-flex; align-items:center; gap:7px; }
+.nav button svg { width:15px; height:15px; opacity:.75; transition:opacity .2s; }
+.nav button.on svg, .nav button:hover svg { opacity:1; }
+@media (max-width:860px) { .nav button span { display:none; } .nav button { padding:0 11px; } }
+
+/* ---- chat ---- */
+.daysep { align-self:stretch; display:flex; align-items:center; gap:12px; margin:6px 0 14px; font:600 11px var(--sans); letter-spacing:.04em; color:var(--text-2); }
+.daysep::before, .daysep::after { content:""; flex:1; height:1px; background:linear-gradient(90deg, transparent, var(--grid) 30%, var(--grid) 70%, transparent); }
+.daysep span { padding:3px 11px; border-radius:999px; border:1px solid var(--grid); background:var(--panel); }
+.dropzone { position:absolute; inset:8px; z-index:8; border:2px dashed color-mix(in srgb, var(--accent) 60%, transparent); border-radius:20px; display:flex; align-items:center; justify-content:center;
+  background:color-mix(in srgb, var(--page) 80%, transparent); pointer-events:none; animation:pagein .18s var(--ease); max-width:none !important; width:auto !important; }
+.dropzone div { display:flex; flex-direction:column; align-items:center; gap:6px; color:var(--text-2); font-size:13px; }
+.dropzone svg { width:34px; height:34px; color:var(--accent); }
+.dropzone b { font-size:16px; color:var(--text); }
+
+/* answers: quotes, small headings, code with its language and a copy button */
+.md blockquote { margin:8px 0; padding:6px 14px; border-left:3px solid; border-image:var(--grad) 1; background:color-mix(in srgb, var(--accent) 5%, transparent); color:var(--text); border-radius:0 8px 8px 0; }
+.md h4 { font:650 13.5px var(--sans); margin:10px 0 4px; color:var(--text); }
+.md del { opacity:.6; }
+.md a { text-decoration:underline; text-decoration-color:color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset:2px; }
+.md .code { position:relative; margin:10px 0; }
+.md .code pre { margin:0; padding-top:28px; }
+.md .code .lang { position:absolute; left:12px; top:7px; font:600 10px var(--mono); letter-spacing:.06em; text-transform:uppercase; color:var(--text-2); }
+.md .ccopy { position:absolute; right:7px; top:5px; border:1px solid var(--border); background:var(--surface); color:var(--text-2); border-radius:6px; padding:1px 8px; font:500 11px var(--mono); opacity:.7; transition:opacity .15s, color .15s, border-color .15s; }
+.md .code:hover .ccopy { opacity:1; }
+.md .ccopy:hover { color:var(--accent); border-color:var(--accent); }
+.md .ccopy.copied { color:var(--good-text); border-color:var(--good); opacity:1; }
+.md .code:not(:has(.lang)) pre { padding-top:11px; }
+
+/* ---- memory list ---- */
+.searchrow { display:flex; gap:8px; margin-bottom:12px; }
+.search { flex:1; display:flex; align-items:center; gap:8px; padding:0 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface); transition:border-color .15s, box-shadow .15s; }
+.search:focus-within { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+.search svg { color:var(--text-2); }
+.search input { flex:1; border:0; background:none; box-shadow:none !important; padding:9px 0; }
+.kinds { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:14px; }
+.kchip { display:inline-flex; align-items:center; gap:6px; border:1px solid var(--border); background:var(--surface); color:var(--text-2); border-radius:999px; padding:4px 11px; font-size:12.5px; transition:background .15s, color .15s, border-color .15s; }
+.kchip i { font:normal 11px var(--mono); opacity:.7; font-variant-numeric:tabular-nums; }
+.kchip:hover { color:var(--text); border-color:var(--baseline); }
+.kchip.on { background:var(--accent-soft); color:var(--accent); border-color:color-mix(in srgb, var(--accent) 40%, transparent); font-weight:600; }
+.memlist { display:flex; flex-direction:column; }
+.memrow { display:flex; gap:12px; align-items:flex-start; width:100%; text-align:left; border:0; border-top:1px solid var(--grid); background:none; padding:11px 10px; border-radius:0; transition:background .12s; }
+.memrow:first-child { border-top:0; }
+.memrow:hover { background:var(--surface-2); border-radius:10px; }
+.memrow:hover + .memrow { border-top-color:transparent; }
+.memrow .who { width:9px; height:9px; border-radius:50%; margin-top:6px; flex:none; background:var(--baseline); }
+.who.by-agent { background:var(--s1); } .who.by-mindwire { background:var(--s2); } .who.by-user { background:var(--s3); } .who.by-system { background:var(--m-skill); }
+.memrow .mtxt { flex:1; min-width:0; display:flex; flex-direction:column; gap:3px; }
+.memrow .mtitle { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.memrow .mtitle b { font-weight:600; color:var(--text); }
+.memrow .mbody { font-size:12.5px; color:var(--text-2); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.memrow.old .mtitle b { color:var(--text-2); text-decoration:line-through; text-decoration-color:var(--baseline); }
+.memrow .mmeta { flex:none; display:flex; flex-direction:column; align-items:flex-end; gap:2px; font-size:11.5px; color:var(--text-2); white-space:nowrap; }
+.memrow .mmeta span + span { font:10.5px var(--mono); opacity:.8; }
+@media (max-width:700px) { .memrow .mmeta span + span { display:none; } }
+
+/* ---- runs: one line each ---- */
+table.runs th, table.runs td { white-space:nowrap; vertical-align:middle; padding:8px 8px; }
+table.runs td.prompt { width:100%; max-width:0; min-width:200px; overflow:hidden; text-overflow:ellipsis; }   /* takes the room that is left, and cuts the text there */
+table.runs td.prompt .tag { margin-right:4px; }
+table.runs td.when { color:var(--text-2); font-size:12.5px; }
+table.runs td.st { width:14px; padding-right:0; }
+.sdot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--baseline); }
+.sdot.done { background:var(--good); } .sdot.error, .sdot.interrupted { background:var(--crit); } .sdot.stopped { background:var(--warn); }
+.sdot.running { background:var(--accent); animation:pulse 1s infinite; }
+
+/* ---- settings: a menu beside the sections ---- */
+.page.settings { max-width:1240px; display:grid; grid-template-columns:190px minmax(0,1fr); gap:22px; align-items:start; }
+.secnav { position:sticky; top:76px; display:flex; flex-direction:column; gap:2px; padding-top:4px; }
+.secnav a { padding:7px 12px; border-radius:9px; color:var(--text-2); font-size:13px; text-decoration:none; border-left:2px solid transparent; transition:background .15s, color .15s; }
+.secnav a:hover { color:var(--text); background:var(--surface-2); text-decoration:none; }
+.secnav a.on { color:var(--text); font-weight:600; background:var(--accent-soft); border-left-color:var(--accent); border-radius:0 9px 9px 0; }
+.secbody { min-width:0; }
+@media (max-width:1000px) {
+  .page.settings { display:block; }
+  .secnav { position:static; flex-direction:row; overflow-x:auto; gap:4px; margin-bottom:12px; padding:0 0 4px; scrollbar-width:none; }
+  .secnav a { white-space:nowrap; border-left:0; border-radius:999px; } .secnav a.on { border-radius:999px; }
+}
+table.health td { overflow-wrap:anywhere; }   /* long paths wrap instead of running out of the card */

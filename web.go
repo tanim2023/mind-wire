@@ -55,16 +55,21 @@ func pageArgs(r *http.Request) (page, size int, ok bool) {
 	return page, size, true
 }
 
-// paged answers one page of a table: counts the matching rows, keeps the page inside them, and reads it.
+// paged reads one page of a table: counts the matching rows, keeps the page inside them, and reads it.
 // sel is everything before WHERE; where and args pick the rows; order sorts them.
-func (a *App) paged(w http.ResponseWriter, page, size int, sel, where, order string, args ...any) {
+func (a *App) paged(page, size int, sel, where, order string, args ...any) map[string]any {
 	total := 0
 	a.db.QueryRow(`SELECT COUNT(*) FROM (`+sel+` WHERE `+where+`)`, args...).Scan(&total)
 	if last := max(1, (total+size-1)/size); page > last { // e.g. rows were deleted while the last page was open
 		page = last
 	}
 	rows := a.q(sel+` WHERE `+where+` ORDER BY `+order+` LIMIT ? OFFSET ?`, append(args, size, (page-1)*size)...)
-	writeJSON(w, map[string]any{"rows": rows, "total": total, "page": page, "size": size, "more": page*size < total})
+	return map[string]any{"rows": rows, "total": total, "page": page, "size": size, "more": page*size < total}
+}
+
+// memKinds counts the memories of each kind, for the filter above the memory list.
+func (a *App) memKinds() []map[string]any {
+	return a.q(`SELECT kind, COUNT(*) n FROM nodes GROUP BY kind ORDER BY n DESC, kind`)
 }
 
 func pathID(r *http.Request) int64 {
@@ -305,7 +310,7 @@ func (a *App) serveWeb(ln net.Listener) error {
 			prompt_tokens, completion_tokens, context_tokens, tool_calls, tool_errors, ctx_nodes, ctx_tools, mem_writes, cost, cached_tokens
 			FROM runs`
 		if page, size, ok := pageArgs(r); ok {
-			a.paged(w, page, size, sel, where, "id DESC", args...)
+			writeJSON(w, a.paged(page, size, sel, where, "id DESC", args...))
 			return
 		}
 		writeJSON(w, a.q(sel+` WHERE `+where+` ORDER BY id DESC LIMIT 100`, args...))
@@ -363,7 +368,7 @@ func (a *App) serveWeb(ln net.Listener) error {
 			}
 			from := min((page-1)*size, len(out))
 			to := min(from+size, len(out))
-			writeJSON(w, map[string]any{"rows": out[from:to], "total": -1, "page": page, "size": size, "more": len(out) > to && to < most})
+			writeJSON(w, map[string]any{"rows": out[from:to], "total": -1, "page": page, "size": size, "more": len(out) > to && to < most, "kinds": a.memKinds()})
 			return
 		}
 		where, args := "1=1", []any{}
@@ -372,7 +377,9 @@ func (a *App) serveWeb(ln net.Listener) error {
 		}
 		sel := `SELECT id, kind, title, substr(body,1,300) body, status, version, updated_at, created_by, review FROM nodes`
 		if paging {
-			a.paged(w, page, size, sel, where, "updated_at DESC, id DESC", args...)
+			res := a.paged(page, size, sel, where, "updated_at DESC, id DESC", args...)
+			res["kinds"] = a.memKinds()
+			writeJSON(w, res)
 			return
 		}
 		writeJSON(w, a.q(sel+` WHERE `+where+` ORDER BY updated_at DESC LIMIT 200`, args...))
