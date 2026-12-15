@@ -9,7 +9,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -134,45 +133,69 @@ func (a *App) tgSend(chat int64, text string) {
 	}
 }
 
-var tgArgRe = regexp.MustCompile(`"(?:command|query|name|title|note|text|path|url)"\s*:\s*"((?:[^"\\]|\\.)*)`)
+// tgStep is one entry of the trail of tools in the progress message: a tool name and how often it ran in a row.
+type tgStep struct {
+	name string
+	n    int
+}
 
-// tgArg is the telling part of a tool call's arguments (the command, the search words), short enough for one line.
-func tgArg(args string) string {
-	m := tgArgRe.FindStringSubmatch(args)
-	if m == nil {
-		return ""
+// tgProgressText is the progress message: what the agent is doing now, what it said in this turn, and the trail
+// of tools it has used so far (names only, repeats counted), so a tool that ran for a blink is still seen.
+func tgProgressText(status, said string, trail []tgStep, running bool, turn int) string {
+	var sb strings.Builder
+	switch {
+	case status != "":
+		sb.WriteString("⏳ " + html.EscapeString(status))
+	case running && len(trail) > 0:
+		sb.WriteString("🔧 Running <b>" + html.EscapeString(trail[len(trail)-1].name) + "</b>…")
+	case said != "":
+		sb.WriteString("✍️ Writing…")
+	default:
+		sb.WriteString("💭 Thinking…")
 	}
-	s := strings.NewReplacer(`\n`, " ", `\t`, " ", `\"`, `"`, `\\`, `\`).Replace(m[1])
-	return clip(strings.Join(strings.Fields(s), " "), 70)
+	if turn > 1 {
+		fmt.Fprintf(&sb, "  <i>turn %d</i>", turn)
+	}
+	if said != "" {
+		if rs := []rune(said); len(rs) > 320 { // the newest part of a long text
+			said = "…" + string(rs[len(rs)-320:])
+		}
+		sb.WriteString("\n<blockquote>" + html.EscapeString(said) + "</blockquote>")
+	}
+	if len(trail) > 0 {
+		show, lead := trail, ""
+		if len(show) > 6 {
+			show, lead = show[len(show)-6:], "… → "
+		}
+		var names []string
+		for _, t := range show {
+			if t.n > 1 {
+				names = append(names, fmt.Sprintf("%s ×%d", html.EscapeString(t.name), t.n))
+			} else {
+				names = append(names, html.EscapeString(t.name))
+			}
+		}
+		sb.WriteString("\n<code>" + lead + strings.Join(names, " → ") + "</code>")
+	}
+	return sb.String()
 }
 
 // tgProgress shows what the agent is doing in one Telegram message that is edited as the run goes on, and removes
-// it when the run ends. Edits are at least 3 seconds apart and only happen when the text changed, which stays far
-// below Telegram's limits; if Telegram still asks to slow down, the next edit waits as long as it says.
+// it when the run ends. Meanwhile the chat shows "typing…". Edits are at least 3 seconds apart and only happen
+// when the text changed, which stays far below Telegram's limits; if Telegram still asks to slow down, the next
+// edit waits as long as it says.
 func (a *App) tgProgress(chat int64, r *Run) (done func()) {
 	var mu sync.Mutex
-	var steps []string
-	phase, running := "🧠 building the context from memory…", ""
+	var said strings.Builder // the assistant's words in this turn
+	var trail []tgStep       // every tool of the run so far
+	status, running, turn := "", false, 0
 	render := func() string {
 		mu.Lock()
 		defer mu.Unlock()
-		var sb strings.Builder
-		sb.WriteString("⏳ <b>Working on it</b>\n")
-		show := steps
-		if len(show) > 10 {
-			fmt.Fprintf(&sb, "<i>… %d earlier steps</i>\n", len(show)-10)
-			show = show[len(show)-10:]
-		}
-		for _, s := range show {
-			sb.WriteString(s + "\n")
-		}
-		if running != "" {
-			sb.WriteString(running + "\n")
-		} else {
-			sb.WriteString(phase + "\n")
-		}
-		return strings.TrimSpace(sb.String())
+		return tgProgressText(status, strings.TrimSpace(said.String()), trail, running, turn)
 	}
+	typing := func() { a.tg("sendChatAction", map[string]any{"chat_id": chat, "action": "typing"}, nil) }
+	typing()
 	var msg struct {
 		ID int64 `json:"message_id"`
 	}
@@ -184,14 +207,21 @@ func (a *App) tgProgress(chat int64, r *Run) (done func()) {
 	stop, finished := make(chan struct{}), make(chan struct{})
 	go func() { // the editor: one edit at most every 3 seconds
 		defer close(finished)
-		notBefore := time.Now().Add(3 * time.Second)
+		gap := 3 * time.Second
+		if chat < 0 { // a group: Telegram allows a bot about 20 messages a minute there, so edit less often
+			gap = 6 * time.Second
+		}
+		notBefore := time.Now().Add(gap)
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
-		for {
+		for n := 1; ; n++ {
 			select {
 			case <-stop:
 				return
 			case <-t.C:
+			}
+			if n%5 == 0 { // Telegram shows "typing…" for about five seconds after each call
+				typing()
 			}
 			text := render()
 			if text == sent || time.Now().Before(notBefore) {
@@ -199,7 +229,7 @@ func (a *App) tgProgress(chat int64, r *Run) (done func()) {
 			}
 			err := a.tg("editMessageText", map[string]any{"chat_id": chat, "message_id": msg.ID, "text": text, "parse_mode": "HTML",
 				"link_preview_options": map[string]any{"is_disabled": true}}, nil)
-			sent, notBefore = text, time.Now().Add(3*time.Second)
+			sent, notBefore = text, time.Now().Add(gap)
 			if te, ok := err.(*tgError); ok && te.Retry > 0 {
 				notBefore = time.Now().Add(time.Duration(te.Retry+1) * time.Second)
 				sent = "" // not shown: try again after the wait
@@ -212,38 +242,30 @@ func (a *App) tgProgress(chat int64, r *Run) (done func()) {
 			defer mu.Unlock()
 			switch e["type"] {
 			case "status":
-				phase = "⏳ " + html.EscapeString(fmt.Sprint(e["text"]))
-			case "context":
-				n := 0
-				if ns, ok := e["nodes"].([]map[string]any); ok {
-					n = len(ns)
+				status = fmt.Sprint(e["text"])
+			case "user_msg": // the user wrote while the agent works
+				status = "📩 Got your message, carrying on"
+			case "step": // a new turn: its words replace the last turn's, the trail of tools stays
+				said.Reset()
+				status, running = "", false
+				if n, ok := e["n"].(int); ok {
+					turn = n + 1
 				}
-				steps = append(steps, fmt.Sprintf("🧠 recalled %d memories", n))
-				phase = "💭 thinking…"
-			case "step":
-				running, phase = "", "💭 thinking…"
 			case "delta":
-				phase = "✍️ writing…"
+				said.WriteString(fmt.Sprint(e["text"]))
 			case "tool_start":
-				line := "▸ <b>" + html.EscapeString(fmt.Sprint(e["name"])) + "</b>"
-				if arg := tgArg(fmt.Sprint(e["args"])); arg != "" {
-					line += " <code>" + html.EscapeString(arg) + "</code>"
+				name := fmt.Sprint(e["name"])
+				if l, _ := e["label"].(string); l != "" { // a shell command the agent named after its purpose
+					name = l
 				}
-				running = line + " …"
+				if len(trail) > 0 && trail[len(trail)-1].name == name {
+					trail[len(trail)-1].n++
+				} else {
+					trail = append(trail, tgStep{name, 1})
+				}
+				running = true
 			case "tool_end":
-				mark := "✓"
-				if ok, _ := e["ok"].(bool); !ok {
-					mark = "✗"
-				}
-				line := mark + " <b>" + html.EscapeString(fmt.Sprint(e["name"])) + "</b>"
-				if arg := tgArg(fmt.Sprint(e["args"])); arg != "" {
-					line += " <code>" + html.EscapeString(arg) + "</code>"
-				}
-				if ms, ok := e["ms"].(int64); ok && ms >= 1000 {
-					line += fmt.Sprintf(" · %.1fs", float64(ms)/1000)
-				}
-				steps = append(steps, line)
-				running, phase = "", "💭 thinking…"
+				running = false
 			}
 		})
 	}
@@ -289,6 +311,11 @@ func (a *App) telegramLoop(ctx context.Context, token string) {
 		return
 	}
 	note("@"+me.Username, "")
+	// the commands appear in Telegram's menu button, so nobody has to remember them
+	tgCall(ctx, token, "setMyCommands", map[string]any{"commands": []map[string]string{
+		{"command": "new", "description": "Start a fresh conversation"},
+		{"command": "stop", "description": "Stop the task that is running"},
+		{"command": "stats", "description": "Today's usage"}}}, nil)
 	log.Printf("telegram bot @%s is polling", me.Username)
 	offset, _ := strconv.ParseInt(a.setting("tg_offset", "0"), 10, 64)
 	for {
@@ -382,6 +409,7 @@ type tgMedia struct {
 
 func (a *App) tgHandle(chat int64, text string, media [][3]string) {
 	var atts []int64
+	spoken := false // the user sent a voice message: the answer is spoken as well as written
 	for _, m := range media {
 		att, err := a.tgDownload(m[0], m[1], m[2])
 		if err != nil {
@@ -396,10 +424,19 @@ func (a *App) tgHandle(chat int64, text string, media [][3]string) {
 			return
 		}
 		atts = append(atts, att.ID)
+		spoken = spoken || fileKind(att.Mime, att.Name) == "audio"
 	}
 	switch text {
 	case "/start":
-		a.tgSend(chat, "Hi! I'm ready. Send me a message. /new starts a fresh conversation, /stats shows usage.")
+		a.tgSend(chat, "Hi! I'm ready. Send me a message.\n\n/new starts a fresh conversation\n/stop stops the task that is running\n/stats shows today's usage")
+		return
+	case "/stop":
+		if v, ok := a.tgRuns.Load(chat); ok && v.(*Run).stream != nil {
+			v.(*Run).stream.cancel()
+			a.tgSend(chat, "Stopping.")
+		} else {
+			a.tgSend(chat, "Nothing is running.")
+		}
 		return
 	case "/new":
 		a.newConversation("telegram")
@@ -414,14 +451,76 @@ func (a *App) tgHandle(chat int64, text string, media [][3]string) {
 		a.tgSend(chat, fmt.Sprintf("Today (UTC): %v prompts, %v tokens in, %v tokens out, %v tool calls.\nMemory: %d nodes, %d connections.", s["n"], s["pt"], s["ct"], s["tc"], nodes, edges))
 		return
 	}
+	if text == "" && len(atts) == 0 {
+		return
+	}
+	// the agent is working: it gets the message and carries on. A chat that was not following the task yet
+	// (it was started from the web page, or from another chat) now sees its progress and gets its answer too.
+	if cur, joined := a.interject("telegram", text, atts, chat); cur != nil {
+		if spoken {
+			cur.inMu.Lock()
+			cur.voiceTo[chat] = true
+			cur.inMu.Unlock()
+		}
+		if joined {
+			a.tgRuns.Store(chat, cur)
+			done := a.tgProgress(chat, cur)
+			<-cur.doneCh
+			a.tgRuns.CompareAndDelete(chat, cur)
+			done()
+			a.tgAnswer(chat, cur, cur.Answer)
+		}
+		return
+	}
 	r := a.startRun("telegram", text, "agent", atts...)
+	r.inMu.Lock()
+	r.tgChats[chat] = true
+	r.voiceTo[chat] = spoken
+	r.inMu.Unlock()
+	a.tgRuns.Store(chat, r)
 	done := a.tgProgress(chat, r) // one message that says what the agent is doing, edited as it works
 	ans, _ := a.execRun(r, text)
+	a.tgRuns.CompareAndDelete(chat, r)
 	done()
+	a.tgAnswer(chat, r, ans)
+}
+
+// tgAnswer delivers a finished task to a chat: the text, the files, and the answer read aloud when the user
+// spoke to the agent and a text-to-speech model is set.
+func (a *App) tgAnswer(chat int64, r *Run, ans string) {
 	a.tgSend(chat, ans)
-	for _, f := range a.files(r.ID, "out") {
+	files := a.files(r.ID, "out")
+	for _, f := range files {
 		a.tgSendFile(chat, f)
 	}
+	r.inMu.Lock()
+	spoken := r.voiceTo[chat]
+	r.inMu.Unlock()
+	for _, f := range files { // the agent already made audio for this answer itself
+		spoken = spoken && !strings.HasPrefix(f.Mime, "audio/")
+	}
+	if !spoken || !a.use("tts").OK || r.Failed || strings.TrimSpace(ans) == "" {
+		return
+	}
+	stop := make(chan struct{})
+	go func() { // "recording a voice message…" under the bot's name while the audio is made
+		for {
+			a.tg("sendChatAction", map[string]any{"chat_id": chat, "action": "record_voice"}, nil)
+			select {
+			case <-stop:
+				return
+			case <-time.After(4 * time.Second):
+			}
+		}
+	}()
+	f, err := a.say(context.Background(), ans, "", "opus")
+	close(stop)
+	if err != nil {
+		log.Printf("voice reply failed: %v", err)
+		a.tgSend(chat, "I could not make the voice reply: "+clip(err.Error(), 200))
+		return
+	}
+	a.tgSendFile(chat, f)
 }
 
 // tgBroadcast sends a message to every approved chat (used for scheduled tasks).

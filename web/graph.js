@@ -9,7 +9,7 @@ class MindGraph {
     this.hover = null; this.drag = null; this.raf = 0;
     this.tip = document.createElement('div'); this.tip.className = 'tip'; this.tip.style.display = 'none';
     document.body.appendChild(this.tip);
-    this.adj = new Map(); this.match = null; this.hudText = '';
+    this.adj = new Map(); this.match = null; this.hudText = ''; this.sprites = new Map(); this.hidden = false;
     const host = canvas.parentElement, mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; };
     this.hud = host.appendChild(mk('div', 'ghud'));            // read-out: nodes, connections, zoom
     const ctl = host.appendChild(mk('div', 'gctl'));
@@ -21,14 +21,17 @@ class MindGraph {
   }
   theme() {
     const s = getComputedStyle(document.documentElement), v = n => s.getPropertyValue(n).trim();
+    this.glow = v('--glow') === '1';
     this.col = {agent: v('--s1'), mindwire: v('--s2'), user: v('--s3'), text: v('--text'), text2: v('--text-2'),
       surface: v('--surface'), grid: v('--grid'), base: v('--baseline'), accent: v('--accent'), mono: v('--mono'),
       recalled: v('--m-recalled'), skill: v('--m-skill'), found: v('--m-found'), updated: v('--m-updated'), added: v('--m-added')};
+    this.sprites.clear();
     this.kick(0.01);
   }
   resize() {
     const r = this.c.getBoundingClientRect(), d = window.devicePixelRatio || 1;
-    if (!r.width) return;
+    this.hidden = !r.width;
+    if (this.hidden) return;
     this.w = r.width; this.h = r.height;
     this.c.width = r.width * d; this.c.height = r.height * d;
     this.g.setTransform(d, 0, 0, d, 0, 0);
@@ -66,6 +69,9 @@ class MindGraph {
 
   frame() {
     this.raf = 0;
+    const now = performance.now();
+    this.pulses = this.pulses.filter(p => now - p.t < 1600);   // before drawing: an expired pulse would draw at full strength
+    if (this.hidden) return;   // not on screen: no physics, no drawing until resize() sees it again
     if (this.alpha > 0.004) this.tick();
     if (this.auto && !this.free && this.nodes.length && this.w) {   // ease the view towards showing every node
       let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
@@ -75,20 +81,29 @@ class MindGraph {
       this.pan.x += (-(x0 + x1) / 2 * this.zoom - this.pan.x) * 0.15; this.pan.y += (-(y0 + y1) / 2 * this.zoom - 6 - this.pan.y) * 0.15;
     }
     this.draw();
-    const now = performance.now();
-    this.pulses = this.pulses.filter(p => now - p.t < 1600);
     if (this.alpha > 0.004 || this.pulses.length) this.raf = requestAnimationFrame(() => this.frame());
   }
   tick() {
-    const N = this.nodes, a = this.alpha;
+    const N = this.nodes, a = this.alpha, C = 300, cells = new Map(), key = (cx, cy) => (cx + 1e5) * 2e5 + (cy + 1e5);
+    for (let i = 0; i < N.length; i++) {
+      const p = N[i]; p.cx = Math.floor(p.x / C); p.cy = Math.floor(p.y / C);
+      const k = key(p.cx, p.cy); let b = cells.get(k);
+      if (!b) cells.set(k, b = []);
+      b.push(i);
+    }
     for (let i = 0; i < N.length; i++) {
       const p = N[i];
-      for (let j = i + 1; j < N.length; j++) {
-        const q = N[j]; let dx = p.x - q.x, dy = p.y - q.y, d2 = dx * dx + dy * dy;
-        if (d2 < 1) { dx = Math.random() - .5; dy = Math.random() - .5; d2 = 1; }
-        if (d2 > 90000) continue;
-        const f = 1400 / Math.max(d2, 250) * a;   // capped, so two nodes that start close are not thrown out of sight
-        p.vx += dx * f; p.vy += dy * f; q.vx -= dx * f; q.vy -= dy * f;
+      for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) {
+        const b = cells.get(key(p.cx + ox, p.cy + oy));
+        if (!b) continue;
+        for (const j of b) {
+          if (j <= i) continue;
+          const q = N[j]; let dx = p.x - q.x, dy = p.y - q.y, d2 = dx * dx + dy * dy;
+          if (d2 < 1) { dx = Math.random() - .5; dy = Math.random() - .5; d2 = 1; }
+          if (d2 > 90000) continue;
+          const f = 1400 / Math.max(d2, 250) * a;   // capped, so two nodes that start close are not thrown out of sight
+          p.vx += dx * f; p.vy += dy * f; q.vx -= dx * f; q.vy -= dy * f;
+        }
       }
       const pull = this.auto && N.length <= 14 ? 0.06 : 0.012;   // the small picture keeps loose nodes close together
       p.vx -= p.x * pull * a; p.vy -= p.y * pull * a;
@@ -103,6 +118,18 @@ class MindGraph {
       p.vx *= 0.82; p.vy *= 0.82; p.x += p.vx; p.y += p.vy;
     }
     this.alpha *= 0.985;
+  }
+  sprite(col) {
+    let s = this.sprites.get(col);
+    if (!s) {
+      s = document.createElement('canvas'); s.width = s.height = 64;
+      const x = s.getContext('2d'), gr = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+      x.fillStyle = col; x.fillRect(0, 0, 64, 64);
+      gr.addColorStop(0, 'rgba(0,0,0,.7)'); gr.addColorStop(.35, 'rgba(0,0,0,.28)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+      x.globalCompositeOperation = 'destination-in'; x.fillStyle = gr; x.fillRect(0, 0, 64, 64);
+      this.sprites.set(col, s);
+    }
+    return s;
   }
   sx(x) { return this.w / 2 + this.pan.x + x * this.zoom; }
   sy(y) { return this.h / 2 + this.pan.y + y * this.zoom; }
@@ -145,14 +172,17 @@ class MindGraph {
       g.strokeStyle = p.who === 'lit' ? c.text : (c[p.who] || c.agent); g.globalAlpha = (1 - k) * 0.8; g.lineWidth = 2; g.stroke();
     }
     g.globalAlpha = 1;
+    const glow = this.glow && this.nodes.length < 400;
     for (const n of this.nodes) {
       const x = this.sx(n.x), y = this.sy(n.y), r = n.r * Math.max(z, .6);
       if (x < -30 || y < -30 || x > this.w + 30 || y > this.h + 30) continue;
+      const col = n.status === 'active' ? c[n.how] || c[n.created_by] || c.agent : '';
       g.globalAlpha = on(n) ? 1 : 0.2;
+      if (col && glow) { const R = r * 2.6 + 6; g.drawImage(this.sprite(col), x - R, y - R, R * 2, R * 2); }
       g.beginPath(); g.arc(x, y, r + 2, 0, 6.283); g.fillStyle = c.surface; g.fill();     // 2px surface ring
       g.beginPath(); g.arc(x, y, r, 0, 6.283);
-      if (n.status !== 'active') { g.strokeStyle = c.base; g.lineWidth = 1.5; g.stroke(); }
-      else { g.fillStyle = c[n.how] || c[n.created_by] || c.agent; g.fill(); }
+      if (!col) { g.strokeStyle = c.base; g.lineWidth = 1.5; g.stroke(); }
+      else { g.fillStyle = col; g.fill(); }
       if (this.lit.has(n.id)) { g.beginPath(); g.arc(x, y, r + 4, 0, 6.283); g.strokeStyle = c.text; g.lineWidth = 2; g.stroke(); }
       if (n === f || (this.match && this.match.has(n.id))) { g.beginPath(); g.arc(x, y, r + 5, 0, 6.283); g.strokeStyle = c.accent; g.lineWidth = 1.5; g.setLineDash([3, 3]); g.stroke(); g.setLineDash([]); }
     }

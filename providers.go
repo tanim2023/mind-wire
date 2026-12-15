@@ -18,11 +18,13 @@ import (
 // A provider is one OpenAI-compatible server. Each lists the models it is used for and what those models can do.
 type ModelDef struct {
 	ID      string   `json:"id"`
-	Type    string   `json:"type"`    // chat, embedding or image (image generation)
-	Inputs  []string `json:"inputs"`  // chat: what it reads besides text: image, audio, video, pdf
-	Efforts []string `json:"efforts"` // chat: the thinking levels it offers, e.g. low, medium, high
-	Dims    int      `json:"dims"`    // embedding: vector size to ask for (0 = the model's own)
-	Prefix  string   `json:"prefix"`  // embedding: text put in front of search queries
+	Type    string   `json:"type"`             // chat, embedding, image (image generation), stt (speech to text) or tts (text to speech)
+	Inputs  []string `json:"inputs"`           // chat: what it reads besides text: image, audio, video, pdf
+	Efforts []string `json:"efforts"`          // chat: the thinking levels it offers, e.g. low, medium, high
+	Dims    int      `json:"dims"`             // embedding: vector size to ask for (0 = the model's own)
+	Prefix  string   `json:"prefix"`           // embedding: text put in front of search queries
+	Voice   string   `json:"voice"`            // tts: the voice to ask for (empty = the model's usual one)
+	Voices  []string `json:"voices,omitempty"` // tts: voices the model is known to have, offered when choosing one
 	// chat: price of one million tokens, in whatever currency the user thinks in (0 = free or unknown)
 	PriceIn    float64 `json:"price_in"`
 	PriceCache float64 `json:"price_cache"` // input tokens read from the provider's cache (0 = same as price_in)
@@ -50,6 +52,8 @@ type Setup struct {
 	Mindwire  Choice     `json:"mindwire"` // empty model = same as the agent
 	Embedding string     `json:"embedding"`
 	Image     string     `json:"image"` // image generation, optional
+	STT       string     `json:"stt"`   // speech to text, optional: without it audio is transcribed on this machine
+	TTS       string     `json:"tts"`   // text to speech, optional
 }
 
 // Use is a resolved choice: where to send the request and what the model can do.
@@ -154,6 +158,10 @@ func (a *App) use(role string) Use {
 		ch, typ = Choice{Model: s.Embedding}, "embedding"
 	case "image":
 		ch, typ = Choice{Model: s.Image}, "image"
+	case "stt":
+		ch, typ = Choice{Model: s.STT}, "stt"
+	case "tts":
+		ch, typ = Choice{Model: s.TTS}, "tts"
 	}
 	p, m, ok := s.find(ch.Model, typ)
 	if !ok {
@@ -356,7 +364,7 @@ func (a *App) setupView() map[string]any {
 	if inputs == nil {
 		inputs = []string{}
 	}
-	return map[string]any{"providers": provs, "agent": s.Agent, "mindwire": s.Mindwire, "embedding": s.Embedding, "image": s.Image,
+	return map[string]any{"providers": provs, "agent": s.Agent, "mindwire": s.Mindwire, "embedding": s.Embedding, "image": s.Image, "stt": s.STT, "tts": s.TTS,
 		"agent_inputs": inputs, "agent_efforts": u.Def.Efforts, "reembed": a.reembedInfo()}
 }
 
@@ -372,6 +380,8 @@ func (a *App) applySetup(ctx context.Context, raw []byte) error {
 		Mindwire  Choice `json:"mindwire"`
 		Embedding string `json:"embedding"`
 		Image     string `json:"image"`
+		STT       string `json:"stt"`
+		TTS       string `json:"tts"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return fmt.Errorf("the settings could not be read: %v", err)
@@ -381,7 +391,7 @@ func (a *App) applySetup(ctx context.Context, raw []byte) error {
 	for _, p := range old.Providers {
 		oldKey[p.ID] = p.APIKey
 	}
-	s := Setup{Agent: in.Agent, Mindwire: in.Mindwire, Embedding: in.Embedding, Image: in.Image}
+	s := Setup{Agent: in.Agent, Mindwire: in.Mindwire, Embedding: in.Embedding, Image: in.Image, STT: in.STT, TTS: in.TTS}
 	seen := map[string]bool{}
 	for i, ip := range in.Providers {
 		p := ip.Provider
@@ -406,7 +416,7 @@ func (a *App) applySetup(ctx context.Context, raw []byte) error {
 			if m.ID == "" {
 				continue
 			}
-			if m.Type != "embedding" && m.Type != "image" {
+			if !has(modelTypes, m.Type) {
 				m.Type = "chat"
 			}
 			if ids[m.Type+"/"+m.ID] {
@@ -434,6 +444,9 @@ func (a *App) applySetup(ctx context.Context, raw []byte) error {
 			if m.Type != "embedding" {
 				m.Dims, m.Prefix = 0, ""
 			}
+			if m.Voice = strings.TrimSpace(m.Voice); m.Type != "tts" {
+				m.Voice, m.Voices = "", nil
+			}
 			models = append(models, m)
 		}
 		p.Models = models
@@ -455,6 +468,12 @@ func (a *App) applySetup(ctx context.Context, raw []byte) error {
 	if _, _, ok := s.find(s.Image, "image"); !ok {
 		s.Image = ""
 	}
+	if _, _, ok := s.find(s.STT, "stt"); !ok {
+		s.STT = ""
+	}
+	if _, _, ok := s.find(s.TTS, "tts"); !ok {
+		s.TTS = ""
+	}
 	nc := Conn{BaseURL: ep.BaseURL, APIKey: ep.APIKey, EmbedModel: em.ID, EmbedDims: em.Dims, QueryPrefix: em.Prefix}
 	if oc := a.conn(); nc.BaseURL != oc.BaseURL || nc.APIKey != oc.APIKey || nc.embedSig() != oc.embedSig() {
 		tctx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -469,6 +488,7 @@ func (a *App) applySetup(ctx context.Context, raw []byte) error {
 		go a.reembedAll()
 	}
 	a.imageSkill()
+	a.speechSkill()
 	return nil
 }
 

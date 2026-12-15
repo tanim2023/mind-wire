@@ -79,6 +79,15 @@ func (h *Hub) get(id int64) *runStream {
 	return h.runs[id]
 }
 
+// cancelAll stops every run that is queued or in progress (used when the process shuts down).
+func (h *Hub) cancelAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, s := range h.runs {
+		s.cancel()
+	}
+}
+
 func (h *Hub) finish(id int64) {
 	if s := h.get(id); s != nil {
 		s.close()

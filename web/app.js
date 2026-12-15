@@ -42,8 +42,11 @@ function hl(src) {
 let G = null;            // the graphs live outside Alpine so they are not wrapped in a reactive proxy
 let M = null;            // the small graph beside the chat: one answer's memories
 let sideTimer = 0, rawTimer = 0;
-let graphTimer = 0;
+let graphTimer = 0, memTimer = 0;
 let palTimer = 0;
+let player = null;       // the answer being read aloud
+let sayQueue = [], sayGen = 0; // what is waiting to be read, and a counter that a stop moves on
+const spoken = new Map(); // audio already made in this page, by message
 let W = null;            // the graph in the mind-wire window
 let mwES = null, mwCloseTimer = 0, mwGraphTimer = 0, mwEnded = 0, mwQuiet = false, mwHow = new Map();
 
@@ -51,6 +54,7 @@ function app() {
   return {
     tab: 'Chat', memView: 'graph', actView: 'overview', health: null, chat: [], hist: {more: false, first: 0, busy: false}, draft: '', busy: 0, graphCount: 0, activity: [], mw: {active: false, text: ''},
     stats: null, period: 'today', runs: [], run: null, runFilter: '', mem: [], memQ: '', node: null,
+    memPg: {page: 1, size: 50, total: 0, more: false, busy: false, q: ''}, runPg: {page: 1, size: 50, total: 0, more: false, busy: false},
     pending: [], uploading: false, recording: false, dragging: false,
     settings: null, saved: '', saving: false, setup: null, savedSetup: '', savedEmbed: '', schedules: [], sched: {title: '', prompt: '', run_at: '', repeat_minutes: 0, times: '', until: ''}, backups: null, backingUp: false,
     theme: localStorage.getItem('theme') || '',
@@ -58,8 +62,30 @@ function app() {
     raw: null, rawId: 0, rawRuns: [], rawMode: 'text',
     mwv: {open: false, run: 0, live: false, title: '', nodes: [], chat: [], runs: [], items: [], graphN: 0, summary: '', stats: '', status: '', closing: false},
     mwAuto: localStorage.getItem('mwauto') !== '0',
+    autoRead: localStorage.getItem('autoread') === '1', say: {key: '', loading: false},
     pal: {open: false, q: '', i: 0, mem: [], busy: false}, gq: '', gfound: null, tgTok: '', tgChat: '', tgBusy: false, tgMsg: '', prompts: null, promptsSaved: '',
     auth: {password_set: false, from_config: false}, pw: {current: '', next: '', again: '', msg: '', err: ''},
+    toasts: [], away: false, now: Date.now(), setupSnap: '', credits: {},
+    kinds: {chat: 'Chat', embedding: 'Embeddings', image: 'Images', stt: 'Speech to text', tts: 'Text to speech'},
+    kindList: [['chat', 'Chat'], ['embedding', 'Embeddings'], ['image', 'Images'], ['stt', 'Speech to text'], ['tts', 'Text to speech']],
+    presets: [
+      {name: 'Ollama', hint: 'Models on this computer', url: 'http://localhost:11434/v1'},
+      {name: 'LM Studio', hint: 'Models on this computer', url: 'http://localhost:1234/v1'},
+      {name: 'OpenAI', hint: 'Needs an API key', url: 'https://api.openai.com/v1', key: true},
+      {name: 'Anthropic', hint: 'Claude. Needs an API key', url: 'https://api.anthropic.com/v1', key: true},
+      {name: 'Google Gemini', hint: 'Needs an API key', url: 'https://generativelanguage.googleapis.com/v1beta/openai', key: true},
+      {name: 'OpenRouter', hint: 'Many models, one key', url: 'https://openrouter.ai/api/v1', key: true},
+      {name: 'DeepSeek', hint: 'Needs an API key', url: 'https://api.deepseek.com/v1', key: true},
+      {name: 'Groq', hint: 'Needs an API key', url: 'https://api.groq.com/openai/v1', key: true},
+      {name: 'Mistral', hint: 'Needs an API key', url: 'https://api.mistral.ai/v1', key: true},
+      {name: 'xAI', hint: 'Grok. Needs an API key', url: 'https://api.x.ai/v1', key: true},
+    ],
+    ideas: [
+      {t: 'What do you know about me?', d: 'See what is in memory', p: 'What do you know about me? Give me a short overview.'},
+      {t: 'Tidy your memory', d: 'Audit it and fix what is out of order', p: 'Check your memories with an audit and fix what is out of order.'},
+      {t: 'Remind me…', d: 'Set a reminder in plain words', p: 'Remind me tomorrow at 9:00 to ', fill: true},
+      {t: 'What have you learned?', d: 'The skills picked up so far', p: 'Which skills have you learned so far? List them briefly.'},
+    ],
     get P() { return this.stats[this.period]; },
     get T() { return this.stats.today; },
 
@@ -67,10 +93,18 @@ function app() {
     async api(url, body) {
       const r = await fetch(url, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : undefined);
       if (r.status === 401) { location.href = '/login.html'; throw new Error('signed out'); }
-      if (!r.ok) { const t = await r.text(); alert(t); throw new Error(t); }
+      if (!r.ok) { const t = await r.text(); this.toast(t, 'bad'); throw new Error(t); }
       return r.json();
     },
     md,
+    toast(text, kind) {
+      const k = Date.now() + Math.random();
+      this.toasts.push({k, text: String(text).slice(0, 300), kind: kind || ''});
+      setTimeout(() => { this.toasts = this.toasts.filter(t => t.k !== k); }, kind === 'bad' ? 7000 : 3200);
+    },
+    greeting() { const h = new Date().getHours(); return h < 5 ? 'Still up?' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'; },
+    useIdea(s) { this.draft = s.p; if (s.fill) this.$nextTick(() => { const d = this.$refs.draft; d.focus(); d.setSelectionRange(d.value.length, d.value.length); }); else this.send(); },
+    navMove() { this.$nextTick(() => { const n = this.$refs.nav, b = n && n.querySelector('button.on'), g = this.$refs.navglow; if (b && g) { g.style.left = b.offsetLeft + 'px'; g.style.width = b.offsetWidth + 'px'; } }); },
     num(n) { return (n || 0).toLocaleString(); },
     dur(ms) { ms = ms || 0; return ms < 1000 ? ms + ' ms' : ms < 60000 ? (ms / 1000).toFixed(1) + ' s' : Math.floor(ms / 60000) + ' m ' + Math.round(ms % 60000 / 1000) + ' s'; },
     pct(a, b) { return b ? (100 * a / b).toFixed(1) + '%' : '–'; },
@@ -96,7 +130,8 @@ function app() {
       if (this.activity.length > 120) this.activity.pop();
     },
     tidy(text, channel) { text = (text || '').replace(/\n*\[Attached files, saved in the workspace:[\s\S]*\]\s*$/, ''); return channel === 'schedule' ? text.replace(/^\[(?:Scheduled task|Reminder) #\d+ "(.*?)" is due now[^\]]*\]\n/, '⏰ $1\n') : text; },
-    scroll() { this.$nextTick(() => { const f = this.$refs.feed; if (f) f.scrollTop = f.scrollHeight; }); },
+    // instant by default: streamed text calls this many times a second, and a smooth scroll restarted that often stutters
+    scroll(smooth) { this.$nextTick(() => { const f = this.$refs.feed; if (f) f.scrollTo({top: f.scrollHeight, behavior: smooth ? 'smooth' : 'auto'}); }); },
 
     // ---------- start ----------
     async init() {
@@ -105,13 +140,20 @@ function app() {
       M = new MindGraph(this.$refs.mcanvas, id => this.openNode(id), true);
       W = new MindGraph(this.$refs.wcanvas, id => this.openNode(id), true);
       this.loadGraph();
+      this.$watch('tab', () => this.navMove()); this.navMove(); setTimeout(() => this.navMove(), 400); addEventListener('resize', () => this.navMove());
+      setInterval(() => { if (this.busy) this.now = Date.now(); }, 1000);
       const hist = await this.api('/api/history'), h = hist.messages;
       this.fresh = hist.fresh;
       this.chat = this.histRows(hist);
       this.hist = {more: hist.more, first: h.length ? h[0].id : 0, busy: false};
+      if (hist.running) {     // the page was reloaded while the agent works: follow that task again, from its start
+        this.busy = hist.running.run;
+        this.follow(this.addPending(hist.running.run, hist.running.channel), hist.running.run, null);
+      }
       this.scroll(); setTimeout(() => this.scroll(), 80);
       this.listen();
       this.loadSetup();
+      this.loadCredits(); setInterval(() => this.loadCredits(), 300000);
       this.api('/api/auth').then(a => this.auth = a);
       const last = h.filter(m => m.role === 'assistant').pop();
       if (last) this.loadSide(last.run_id);
@@ -136,7 +178,7 @@ function app() {
         this.$nextTick(() => { f.scrollTop = top + f.scrollHeight - was; });   // keep the message the user was reading in place
       } finally { this.hist.busy = false; }
     },
-    feedScroll(e) { if (e.target.scrollTop < 80) this.loadOlder(); },
+    feedScroll(e) { const f = e.target; if (f.scrollTop < 80) this.loadOlder(); this.away = f.scrollHeight - f.scrollTop - f.clientHeight > 320; },
 
     // ---------- conversation: clear the window, or start without the last exchange ----------
     async clearChat() { await this.api('/api/conversation', {action: 'clear'}); this.chat = []; this.hist = {more: false, first: 0, busy: false}; },
@@ -164,8 +206,61 @@ function app() {
 
     // ---------- raw: the exact request and everything that came back ----------
     hl,
+    // ---------- listening: an answer read aloud by the text-to-speech model ----------
+    canSpeak() { return !!(this.setup && this.setup.tts); },
+    toggleAutoRead() {
+      this.autoRead = !this.autoRead; localStorage.setItem('autoread', this.autoRead ? '1' : '0');
+      if (!this.autoRead) this.hush();
+      this.toast(this.autoRead ? 'New answers will be read aloud' : 'Reading aloud is off', 'ok');
+    },
+    hush() { sayGen++; sayQueue = []; if (player) { player.pause(); player = null; } this.say = {key: '', loading: false}; },
+    // The link under an answer: read that answer now (or stop, when it is the one being read).
+    readAloud(m) {
+      if (this.say.key === m.key) return this.hush();
+      this.hush();
+      sayQueue.push({key: m.key, id: m.key, text: m.content});
+      this.sayNext();
+    },
+    // Reading by itself: what the agent says goes in a line, so a note between two steps is not cut off by the next.
+    saySoon(m, text, id) {
+      if (!this.autoRead || !this.canSpeak() || m.channel !== 'web' || !(text || '').trim()) return;
+      try { if (sessionStorage.getItem('said-' + id)) return; sessionStorage.setItem('said-' + id, '1'); } catch (e) {}   // not again after a reload
+      sayQueue.push({key: m.key, id, text, auto: true});
+      this.sayNext();
+    },
+    async sayNext() {
+      if (this.say.key || !sayQueue.length) return;
+      const it = sayQueue.shift(), gen = sayGen;
+      const next = () => { if (gen !== sayGen) return; player = null; this.say = {key: '', loading: false}; this.sayNext(); };
+      this.say = {key: it.key, loading: true};
+      try {
+        let src = spoken.get(it.id);
+        if (!src) {
+          const r = await fetch('/api/say', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: it.text})});
+          if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'http ' + r.status);
+          src = URL.createObjectURL(await r.blob());
+          spoken.set(it.id, src);
+        }
+        if (gen !== sayGen) return;                         // stopped while the audio was being made
+        player = new Audio(src);
+        player.onended = player.onerror = next;
+        this.say.loading = false;
+        await player.play();
+      } catch (e) {
+        if (gen !== sayGen) return;
+        if (e && e.name === 'NotAllowedError') { this.hush(); return this.toast('The browser did not let the sound start by itself: press "listen" under the answer.', 'bad'); }
+        if (!it.auto || !/nothing to read/.test(e.message || '')) this.toast('Could not read this aloud: ' + (e.message || e), 'bad');
+        next();
+      }
+    },
     async copy(text, btn) {
-      try { await navigator.clipboard.writeText(text); } catch (e) { return alert('Copying is not allowed by the browser here.'); }
+      try { await navigator.clipboard.writeText(text); }
+      catch (e) {   // a page opened over plain http from another computer has no clipboard API: copy through a hidden field
+        const t = document.createElement('textarea'); t.value = text; t.style.cssText = 'position:fixed;opacity:0'; document.body.appendChild(t); t.select();
+        let ok = false; try { ok = document.execCommand('copy'); } catch (e2) {} t.remove();
+        if (!ok) return this.toast('Copying is not allowed by the browser here.', 'bad');
+      }
+      this.toast('Copied', 'ok');
       if (btn) { btn.classList.add('copied'); setTimeout(() => btn.classList.remove('copied'), 1200); }
     },
     async openRaw(id, keepList) {
@@ -238,7 +333,7 @@ function app() {
             this.act(e.by, (e.by === 'user' ? 'you' : e.by) + ' ' + e.action + ' #' + e.id + ' ' + e.title);
             this.graphSoon(() => G.pulse(e.id, e.by));
             if (e.by === 'mindwire' && this.mwv.live) this.mwGraphSoon();
-            if (this.tab === 'Memory') this.loadMem();
+            if (this.tab === 'Memory') this.memSoon();
             break;
           case 'edge':
             this.act(e.by, (e.by === 'user' ? 'you' : e.by) + ' linked #' + e.src + ' → #' + e.dst + ' (' + e.rel + ')');
@@ -260,9 +355,10 @@ function app() {
           case 'tool_end':
             if (!mwr && e.run === this.side.run) this.sideSoon(e.run);
             if (this.tab === 'Raw' && e.run === this.rawId) this.rawSoon(e.run);
-            this.act(who, (mwr ? 'mind-wire ' : '') + e.name + (e.ok ? ' ✓ ' : ' ✗ failed ') + this.dur(e.ms));
+            this.act(who, (mwr ? 'mind-wire ' : '') + (e.label ? e.label + ' (' + e.name + ')' : e.name) + (e.ok ? ' ✓ ' : ' ✗ failed ') + this.dur(e.ms));
             break;
           case 'done':
+            this.loadCredits(true);
             if (mwr) { this.mw = {active: false, text: ''}; this.act('mindwire', 'mind-wire: ' + (e.answer || '').slice(0, 220)); }
             else { this.act('agent', 'answered in ' + this.dur(e.duration_ms) + ' · ' + this.num(e.context_tokens) + ' context tokens'); if (e.run === this.side.run) this.sideSoon(e.run); }
             if (this.tab === 'Raw' && e.run === this.rawId) this.rawSoon(e.run);
@@ -272,7 +368,7 @@ function app() {
             if (!e.running) this.act('agent', e.error ? 're-embedding stopped: ' + e.error : 're-embedded ' + e.total + ' memories and tools');
             break;
           case 'review':
-            if (this.tab === 'Memory') this.loadMem();
+            if (this.tab === 'Memory') this.memSoon();
             break;
           case 'schedule':
             if (this.tab === 'Tasks') this.loadSchedules();
@@ -353,20 +449,28 @@ function app() {
       if (this.mwAuto && !mwQuiet) this.mwv.open = true;
       mwHow = new Map(); W.setData([], []);
       const v = this.mwv, es = mwES = new EventSource('/api/run/' + run + '/events');
-      let turn = null, k = 0;
-      const piece = (field, text) => {
-        if (!turn) { v.items.push({k: ++k, type: 'turn', thinking: '', text: ''}); turn = v.items[v.items.length - 1]; }
-        turn[field] += text;
+      let turn = null, k = 0, buf = {thinking: '', text: ''}, raf = 0;
+      // streamed text is gathered and put on the page at most once a frame, not once per token
+      const flush = () => {
+        if (raf) { cancelAnimationFrame(raf); raf = 0; }
+        if (!buf.thinking && !buf.text) return;
+        if (this.mwv.run === run) {
+          if (!turn) { v.items.push({k: ++k, type: 'turn', thinking: '', text: ''}); turn = v.items[v.items.length - 1]; }
+          turn.thinking += buf.thinking; turn.text += buf.text;
+          this.mwFeedDown();
+        }
+        buf = {thinking: '', text: ''};
       };
+      const piece = (field, text) => { buf[field] += text; if (!raf) raf = requestAnimationFrame(flush); };
       es.onmessage = ev => {
         const e = JSON.parse(ev.data);
         if (this.mwv.run !== run) return es.close();
+        if (e.type === 'thinking' || e.type === 'delta') return piece(e.type === 'delta' ? 'text' : 'thinking', e.text);
+        flush();
         switch (e.type) {
           case 'batch': v.title = e.title; v.nodes = e.nodes; v.chat = e.chat; v.runs = e.runs; this.mwGraph(); break;
           case 'step': turn = null; break;
-          case 'thinking': piece('thinking', e.text); break;
-          case 'delta': piece('text', e.text); break;
-          case 'tool_start': turn = null; v.items.push({k: ++k, type: 'tool', name: e.name, args: this.mwArgs(e.args), state: 'run', ms: 0, preview: ''}); break;
+          case 'tool_start': turn = null; v.items.push({k: ++k, type: 'tool', name: e.label || e.name, args: this.mwArgs(e.args), state: 'run', ms: 0, preview: ''}); break;
           case 'tool_end': { const s = v.items.findLast(i => i.type === 'tool' && i.state === 'run'); if (s) { s.name = e.name; s.state = e.ok ? 'ok' : 'bad'; s.ms = e.ms; s.preview = e.preview || ''; } this.mwGraphSoon(); break; }
           case 'done':
             es.close(); v.live = false; v.status = e.status || 'done'; v.stats = this.statLine(e) + (e.mem_writes ? ' · ' + e.mem_writes + ' memory writes' : '');
@@ -416,22 +520,32 @@ function app() {
 
     // ---------- chat ----------
     addPending(runId, channel) {
-      this.chat.push({key: 'a' + runId + '_' + Date.now(), role: 'assistant', content: '', channel, run_id: runId, pending: true, thinking: '', steps: [], ctx: [], stats: '', files: [], status: ''});
+      this.chat.push({key: 'a' + runId + '_' + Date.now(), role: 'assistant', content: '', channel, run_id: runId, pending: true, thinking: '', steps: [], ctx: [], stats: '', files: [], status: '', built: false, turn: 0, of: 0, t0: Date.now(), open: false});
       return this.chat[this.chat.length - 1];
     },
     async send() {
       const text = this.draft.trim(), files = this.pending;
-      if ((!text && !files.length) || this.busy || this.uploading) return;
-      this.busy = -1; this.draft = ''; this.pending = []; this.fresh = false;
+      if ((!text && !files.length) || this.busy < 0 || this.uploading) return;
+      const working = this.busy > 0;    // the agent is busy: the message is handed to the task in progress
+      if (!working) this.busy = -1;
+      this.draft = ''; this.pending = []; this.fresh = false;
       this.$nextTick(() => this.grow(this.$refs.draft));
-      this.chat.push({key: 'u' + Date.now(), role: 'user', content: text, channel: 'web', at: new Date().toISOString(), steps: [], ctx: [], files});
-      const um = this.chat[this.chat.length - 1];
+      const bubble = () => { this.chat.push({key: 'u' + Date.now(), role: 'user', content: text, channel: 'web', at: new Date().toISOString(), steps: [], ctx: [], files}); return this.chat[this.chat.length - 1]; };
+      let um = working ? null : bubble();
       this.scroll();
       try {
-        const {run_id} = await this.api('/api/chat', {text, attachments: files.map(f => f.id)});
-        this.busy = run_id;
-        this.follow(this.addPending(run_id, 'web'), run_id, um);
-      } catch (e) { this.busy = 0; }
+        const r = await this.api('/api/chat', {text, attachments: files.map(f => f.id)});
+        if (r.added) {
+          // a task was running (perhaps one started from Telegram): it took the message, and its own event shows it
+          if (um) this.chat = this.chat.filter(c => c.key !== um.key);
+          this.busy = r.run_id;
+          if (!this.chat.some(c => c.run_id === r.run_id && c.pending)) this.follow(this.addPending(r.run_id, 'web'), r.run_id, null);
+        } else {
+          um = um || bubble();
+          this.busy = r.run_id;
+          this.follow(this.addPending(r.run_id, 'web'), r.run_id, um);
+        }
+      } catch (e) { if (!working) this.busy = 0; if (!this.draft) this.draft = text; }
       this.scroll();
     },
     isMedia(f) { return /^(image|audio|video)\//.test(f.mime) && f.mime !== 'image/svg+xml'; },
@@ -445,7 +559,7 @@ function app() {
         const r = await fetch('/api/upload', {method: 'POST', body: fd});
         if (!r.ok) throw new Error(await r.text());
         this.pending.push(...await r.json());
-      } catch (e) { alert(e.message || 'The upload failed.'); }
+      } catch (e) { this.toast(e.message || 'The upload failed.', 'bad'); }
       this.uploading = false;
     },
     onPaste(ev) {
@@ -465,34 +579,91 @@ function app() {
           this.upload([new File(chunks, 'voice.' + ext, {type: type.replace('video/', 'audio/')})]);
         };
         rec.start(); this.recording = true;
-      } catch (e) { alert('The microphone is not available: ' + e.message); }
+      } catch (e) { this.toast('The microphone is not available: ' + e.message, 'bad'); }
+    },
+    // what a running answer is doing right now, in a word or two
+    stage(m) {
+      if (m.status) return m.status;
+      if (!m.built && !m.turn) return 'Reading memory';
+      const s = m.steps[m.steps.length - 1];
+      if (s && s.state === 'run') return s.label ? s.label : 'Running ' + s.name;
+      return m.content ? 'Writing' : 'Thinking';
+    },
+    elapsed(m) { const s = Math.max(0, Math.round((this.now - (m.t0 || this.now)) / 1000)); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's'; },
+    // a long task does not fill the answer with chips: the newest few while it runs, one summary when it is done
+    stepsShown(m) { return m.open ? m.steps : m.pending ? m.steps.slice(-5) : []; },
+    stepsNote(m) {
+      const n = m.steps.length, bad = m.steps.filter(s => s.state === 'bad').length;
+      if (m.open) return 'hide steps';
+      if (m.pending) return n > 5 ? '+' + (n - 5) + ' earlier' : '';
+      return n ? n + (n === 1 ? ' step' : ' steps') + (bad ? ' · ' + bad + ' failed' : '') : '';
     },
     stop() { if (this.busy > 0) this.api('/api/run/' + this.busy + '/stop', {}); },
     follow(m, runId, um) {
-      const es = new EventSource('/api/run/' + runId + '/events');
-      const end = () => { es.close(); m.pending = false; if (this.busy === runId) this.busy = 0; };
+      let es, tries = 0, buf = '', tbuf = '', raf = 0;
+      const near = () => { const f = this.$refs.feed; return f && f.scrollHeight - f.scrollTop - f.clientHeight < 140; };
+      // Tokens arrive far faster than the screen redraws: gather them and render the answer at most once a frame.
+      // Every other event flushes first, so nothing is read or reset out of order.
+      const flush = () => {
+        if (raf) { cancelAnimationFrame(raf); raf = 0; }
+        if (!buf && !tbuf) return;
+        const down = near();
+        if (tbuf) { m.thinking += tbuf; tbuf = ''; }
+        if (buf) { m.content += buf; buf = ''; }
+        if (down) this.scroll();
+      };
+      const drop = () => { if (raf) { cancelAnimationFrame(raf); raf = 0; } buf = ''; tbuf = ''; };
+      const end = () => { flush(); if (es) es.close(); m.pending = false; if (this.busy === runId) this.busy = 0; };
+      const open = () => {
+      es = new EventSource('/api/run/' + runId + '/events');
+      es.onopen = () => { if ((m.status || '').startsWith('Connection lost')) m.status = ''; };
       es.onmessage = ev => {
         const e = JSON.parse(ev.data);
-        const near = (() => { const f = this.$refs.feed; return f && f.scrollHeight - f.scrollTop - f.clientHeight < 140; })();
+        tries = 0;
+        if (e.type === 'ping') return;
+        if (e.type === 'delta' || e.type === 'thinking') {
+          if (e.type === 'delta') buf += e.text; else tbuf += e.text;
+          if (!raf) raf = requestAnimationFrame(flush);
+          return;
+        }
+        flush();
+        const down = near();
         switch (e.type) {
-          case 'context': m.ctx = e.nodes || []; break;
+          case 'context': m.ctx = e.nodes || []; m.built = true; m.status = ''; break;
           case 'status': m.status = e.text; break;
+          case 'user_msg':      // said while the agent works, from here or from Telegram: shown above the answer in progress
+            if (!this.chat.some(c => c.key === 'i' + e.id || c.key === 'm' + e.id)) {
+              const i = this.chat.findIndex(c => c.key === m.key);
+              this.chat.splice(i < 0 ? this.chat.length : i, 0, {key: 'i' + e.id, role: 'user', content: e.text, channel: e.channel, at: e.at, steps: [], ctx: [], files: e.files || [], mid: true});
+            }
+            break;
           case 'prompt': if (um) um.content = this.tidy(e.text, um.channel); break;   // e.g. a voice message now has its transcript
           case 'file': m.files.push(e.file); break;
-          case 'step': if (e.n > 0) { m.content = ''; m.thinking = ''; } break;
-          case 'thinking': m.thinking += e.text; break;
-          case 'delta': m.content += e.text; break;
-          case 'tool_start': m.steps.push({name: e.name, state: 'run', args: e.args}); break;
-          case 'tool_end': { const s = m.steps.findLast(s => s.state === 'run'); if (s) { s.name = e.name; s.state = e.ok ? 'ok' : 'bad'; s.ms = e.ms; } break; }
-          case 'done': m.content = e.answer || m.content; m.stats = this.statLine(e) + (e.mem_writes ? ' · ' + e.mem_writes + ' memory writes' : ''); end(); break;
+          case 'step': m.turn = e.n + 1; m.of = e.of || 0; if (!e.retry) m.status = '';
+            if (e.n > 0 && !e.retry) this.saySoon(m, m.content, 'r' + runId + '-' + e.n);   // what the agent said before going on with its tools
+            if (e.n > 0 || e.retry) { m.content = ''; m.thinking = ''; } break;
+          case 'tool_start': this.saySoon(m, m.content, 'r' + runId + '-' + (m.turn || 1)); m.steps.push({k: m.steps.length, name: e.name, label: e.label || '', state: 'run', args: e.args}); break;
+          case 'tool_end': { const s = m.steps.findLast(s => s.state === 'run'); if (s) { s.name = e.name; s.label = e.label || s.label; s.state = e.ok ? 'ok' : 'bad'; s.ms = e.ms; } break; }
+          case 'done': m.content = e.answer || m.content || (e.status && e.status !== 'done' ? 'This task did not finish' + (e.error ? ': ' + e.error : '') + '.' : ''); m.status = ''; m.stats = this.statLine(e) + (e.mem_writes ? ' · ' + e.mem_writes + ' memory writes' : ''); end();
+            if (e.status === 'done' && e.answer) this.saySoon(m, e.answer, 'r' + runId + '-end');
+            break;
         }
-        if (near) this.scroll();
+        if (down) this.scroll();
       };
+      // The connection dropped. If the run is still going, connect again: the server replays it from the start.
       es.onerror = async () => {
         if (!m.pending) return;
-        end();
-        try { const d = await this.api('/api/run/' + runId); if (d.run.status !== 'running') { m.content = d.run.answer; m.stats = this.statLine(d.run); } } catch (e) {}
+        es.close(); flush();
+        try {
+          const d = await (await fetch('/api/run/' + runId)).json();
+          if (d.run.status !== 'running') { m.status = ''; m.content = d.run.answer || m.content || 'This task did not finish' + (d.run.error ? ': ' + d.run.error : '') + '.'; m.stats = this.statLine(d.run); return end(); }
+        } catch (e) {}
+        if (++tries > 40) { m.status = ''; m.content = m.content || 'The connection to the agent was lost. Reload the page to see how the task ended.'; return end(); }
+        m.status = 'Connection lost, reconnecting…';
+        setTimeout(() => { if (!m.pending) return; drop(); m.steps = []; m.content = ''; m.thinking = ''; m.files = []; open(); }, Math.min(1000 * tries, 8000));
       };
+      };
+      open();
     },
 
     // ---------- pages ----------
@@ -520,9 +691,38 @@ function app() {
       lineChart(this.$refs.chCtx, this.stats.context_series.map(r => ({label: '#' + r.id, v: r.context_tokens, tip: 'Prompt #' + r.id + ' · ' + this.when(r.started_at)})),
         'Starting context', 'var(--s1)', 'average');
     },
-    async loadRuns() { this.runs = await this.api('/api/runs?channel=' + this.runFilter); },
+    // ---------- lists in pages: the server counts the rows and sends one page at a time ----------
+    // a reload without a page number stays on the page being read; a new search or filter starts again at page 1
+    async loadRuns(page) {
+      const pg = this.runPg, p = page || pg.page;
+      pg.busy = true;
+      try {
+        const r = await this.api('/api/runs?channel=' + encodeURIComponent(this.runFilter) + '&page=' + p + '&size=' + pg.size);
+        this.runs = r.rows; Object.assign(pg, {page: r.page, total: r.total, more: r.more});
+      } finally { pg.busy = false; }
+    },
+    pageInfo(pg, n) {
+      if (!n) return '';
+      const from = (pg.page - 1) * pg.size + 1, to = from + n - 1;
+      return pg.total >= 0 ? this.num(from) + '–' + this.num(to) + ' of ' + this.num(pg.total) : this.num(from) + '–' + this.num(to) + (pg.more ? ' · more below' : '');
+    },
+    pages(pg) { return pg.total >= 0 ? Math.max(1, Math.ceil(pg.total / pg.size)) : 0; },
+    // turning a page from the buttons under a long list: show the new page from its top
+    async turn(which, page, el) {
+      await (which === 'mem' ? this.loadMem(page) : this.loadRuns(page));
+      const card = el && el.closest('.card');
+      if (card && card.getBoundingClientRect().top < 0) card.scrollIntoView({block: 'start'});
+    },
     async openRun(id) { this.tab = 'Activity'; this.actView = 'runs'; this.run = await this.api('/api/run/' + id); window.scrollTo(0, 0); },
-    async loadMem() { this.mem = await this.api('/api/memory?q=' + encodeURIComponent(this.memQ)); },
+    async loadMem(page, same) {   // same: a reload in the background keeps the search that is on screen, not what is being typed
+      const pg = this.memPg, p = page || pg.page, q = same ? pg.q : this.memQ.trim();
+      pg.busy = true;
+      try {
+        const r = await this.api('/api/memory?q=' + encodeURIComponent(q) + '&page=' + p + '&size=' + pg.size);
+        this.mem = r.rows; Object.assign(pg, {page: r.page, total: r.total, more: r.more, q});
+      } finally { pg.busy = false; }
+    },
+    memSoon() { clearTimeout(memTimer); memTimer = setTimeout(() => this.loadMem(0, true), 400); },   // many memory events arrive together during a run
     async openNode(id) { this.node = await this.api('/api/node/' + id); if (G) G.pulse(id, 'lit'); },
     newNode() { this.node = {node: {id: 0, kind: 'fact', title: '', body: '', status: 'active'}, edges: [], history: [], source: []}; },
     async saveNode() {
@@ -548,7 +748,53 @@ function app() {
     },
 
     // ---------- providers and models ----------
-    async loadSetup() { this.setup = await this.api('/api/setup'); this.savedEmbed = this.setup.embedding; },
+    async loadSetup() { this.setup = await this.api('/api/setup'); this.savedEmbed = this.setup.embedding; this.setupSnap = this.setupCore(); },
+    // what is saved of the set-up, without the fields that only the page uses (open panels, model lists, messages)
+    setupCore() {
+      const s = this.setup; if (!s) return '';
+      const m = x => ({id: x.id, type: x.type, inputs: x.inputs, efforts: x.efforts, dims: x.dims || 0, prefix: x.prefix || '', voice: x.voice || '', voices: x.voices || [], price_in: x.price_in || 0, price_out: x.price_out || 0, price_cache: x.price_cache || 0});
+      return JSON.stringify({providers: s.providers.map(p => ({id: p.id, name: p.name, base_url: p.base_url, api_key: p.api_key || '', api_key_clear: !!p.api_key_clear, models: p.models.map(m)})), agent: s.agent, mindwire: s.mindwire, embedding: s.embedding, image: s.image, stt: s.stt || '', tts: s.tts || ''});
+    },
+    setupDirty() { return this.tab === 'Settings' && !!this.setup && this.setupCore() !== this.setupSnap; },
+    provLine(p) { let h = p.base_url; try { h = new URL(p.base_url).host; } catch (e) {} return (h ? h + ' · ' : '') + p.models.length + (p.models.length === 1 ? ' model' : ' models'); },
+    modelUse(p, m) {
+      const ref = p.id + '/' + m.id, s = this.setup, out = [];
+      if (s.agent.model === ref) out.push('agent');
+      if (s.mindwire.model === ref) out.push('mind-wire');
+      if (s.embedding === ref) out.push('memory search');
+      if (s.image === ref) out.push('images');
+      if (s.stt === ref) out.push('speech to text');
+      if (s.tts === ref) out.push('text to speech');
+      return out;
+    },
+    provUse(p) { return [...new Set(p.models.flatMap(m => this.modelUse(p, m)))]; },
+    // the models a provider offers that are not ticked yet, after the filter; at most 150 are drawn
+    offeredAll(p) { const q = (p.q || '').toLowerCase(); return (p.found || []).filter(o => !p.models.some(m => m.id === o.id) && (!q || o.id.toLowerCase().includes(q))); },
+    offered(p) { return this.offeredAll(p).slice(0, 150); },
+    offeredMore(p) { return Math.max(0, this.offeredAll(p).length - 150); },
+    // one line that says what a model can do and what it costs
+    modelNote(m) {
+      const price = v => '$' + (+v).toFixed(v < 1 ? 3 : 2).replace(/\.?0+$/, '');
+      if (m.type === 'chat') {
+        const reads = ['text'].concat((m.inputs || []).map(k => ({image: 'images', pdf: 'PDF'}[k] || k)));
+        return 'reads ' + reads.join(', ') + ((m.efforts || []).length ? ' · thinking ' + m.efforts.join('/') : '') +
+          ' · ' + (m.price_in || m.price_out ? price(m.price_in || 0) + ' in, ' + price(m.price_out || 0) + ' out per million' : 'no price set');
+      }
+      if (m.type === 'embedding') return m.dims ? m.dims + ' dimensions' : '';
+      if (m.type === 'tts') return 'voice: ' + (m.voice || (m.voices && m.voices[0]) || 'the usual one');
+      return '';
+    },
+    // ---------- credit ----------
+    async loadCredits(fresh) { try { this.credits = await (await fetch('/api/credits' + (fresh ? '?fresh=1' : ''))).json() || {}; } catch (e) {} },
+    // the credit of the provider behind a model, when there is something worth showing
+    credit(ref) { const c = this.credits[(ref || '').split('/')[0]]; return c && c.kind !== 'local' && !(c.kind === 'spent' && !c.amount) ? c : null; },
+    creditClass(c) { return c.kind + (c.kind === 'balance' && c.amount < 1 ? ' low' : ''); },
+    mwModel() { const f = this.modelsOf('chat').find(m => m.ref === (this.setup.mindwire.model || this.setup.agent.model)); return f ? f.label : ''; },
+    removeModel(p, i) {
+      const use = this.modelUse(p, p.models[i]);
+      if (use.length) return this.toast('This model is in use for: ' + use.join(', ') + '. Give that job another model in step 2 first.', 'bad');
+      p.models.splice(i, 1);
+    },
     modelsOf(type) {
       const out = [];
       for (const p of (this.setup ? this.setup.providers : [])) for (const m of p.models) if (m.type === type && m.id) out.push({ref: p.id + '/' + m.id, label: (this.setup.providers.length > 1 ? p.name + ' · ' : '') + m.id, m});
@@ -557,11 +803,37 @@ function app() {
     effortsOf(ref) { const f = this.modelsOf('chat').find(m => m.ref === ref || (!ref && m.ref === this.setup.agent.model)); return f ? f.m.efforts : []; },
     fixEfforts() { for (const c of [this.setup.agent, this.setup.mindwire]) if (c.effort && !this.effortsOf(c.model).includes(c.effort)) c.effort = ''; },
     toggle(list, v) { const i = list.indexOf(v); if (i < 0) list.push(v); else list.splice(i, 1); },
-    addProvider() { this.setup.providers.push({id: 'n' + Date.now(), name: '', base_url: '', api_key: '', key_set: false, api_key_clear: false, models: []}); },
-    removeProvider(i) { if (confirm('Remove this provider and its models?')) this.setup.providers.splice(i, 1); },
-    addModel(p, id) {
-      const emb = /embed|bge|e5-|minilm/i.test(id), img = /image|dall|flux|diffusion|sdxl/i.test(id) && !emb;
-      p.models.push({id, type: emb ? 'embedding' : img ? 'image' : 'chat', inputs: [], efforts: [], dims: 0, prefix: '', price_in: 0, price_out: 0, price_cache: 0});
+    addProvider() {
+      this.setup.providers.push({id: 'n' + Date.now(), name: '', base_url: '', api_key: '', key_set: false, api_key_clear: false, models: [], open: true, needsKey: false, found: null, q: '', manual: '', msg: '', ok: null});
+      this.$nextTick(() => { const all = document.querySelectorAll('.prov'); if (all.length) all[all.length - 1].scrollIntoView({behavior: 'smooth', block: 'center'}); });
+    },
+    // fills in the name and address of a known service
+    quickFill(p, s) {
+      p.name = s.name; p.base_url = s.url; p.needsKey = !!s.key; p.found = null; p.ok = null;
+      p.msg = s.key ? 'Paste the API key, then press Connect.' : '';
+      if (!s.key) this.loadModels(p);   // a local server needs no key: show its models right away
+    },
+    removeProvider(i) {
+      const p = this.setup.providers[i], use = this.provUse(p);
+      if (use.length) return this.toast('A model of this API is in use for: ' + use.join(', ') + '. Give that job another model in step 2 first.', 'bad');
+      if (!p.models.length || confirm('Remove ' + (p.name || 'this API') + ' and its ' + p.models.length + ' models?')) this.setup.providers.splice(i, 1);
+    },
+    // ticks a model: o is what the provider said about it (kind, what it reads, prices), where it said anything
+    addModel(p, o) {
+      const id = o.id;
+      if (!id || p.models.some(m => m.id === id)) return;
+      p.models.push({id, type: o.type || 'chat', inputs: [...(o.inputs || [])], efforts: [...(o.efforts || [])], dims: 0, prefix: '', voice: '', voices: [...(o.voices || [])], price_in: o.price_in || 0, price_out: o.price_out || 0, price_cache: o.price_cache || 0, open: false});
+      // the first model of a kind takes the job that nobody has yet
+      const ref = p.id + '/' + id, st = this.setup, type = o.type || 'chat';
+      if (type === 'chat' && !st.agent.model) st.agent.model = ref;
+      if (type === 'embedding' && !st.embedding) st.embedding = ref;
+      for (const k of ['image', 'stt', 'tts']) if (type === k && !st[k]) st[k] = ref;
+    },
+    addManual(p) {
+      const id = (p.manual || '').trim(); if (!id) return;
+      const emb = /embed|bge-|minilm/i.test(id), tts = /tts|speech|kokoro|chatterbox|orpheus/i.test(id), stt = !tts && /whisper|transcri|voxtral|chirp/i.test(id), img = /dall-e|gpt-image|flux|diffusion|sdxl|imagen/i.test(id);
+      this.addModel(p, (p.found || []).find(o => o.id === id) || {id, type: emb ? 'embedding' : stt ? 'stt' : tts ? 'tts' : img ? 'image' : 'chat'});
+      p.manual = '';
     },
     async loadModels(p) {
       p.loading = true; p.msg = '';
@@ -569,7 +841,7 @@ function app() {
         const r = await this.api('/api/models', {id: p.id, base_url: p.base_url, api_key: p.api_key, api_key_clear: p.api_key_clear});
         p.ok = !r.error;
         if (r.error) p.msg = 'Could not connect: ' + r.error;
-        else { p.found = r.models; p.msg = 'Connected — ' + r.models.length + ' models offered.'; }
+        else { p.found = r.models; p.msg = 'Connected · ' + r.models.length + ' models' + (r.models.some(o => o.known) ? ', with what they read and cost' : ''); }
       } catch (e) { p.ok = false; p.msg = 'Could not connect.'; }
       p.loading = false;
     },
@@ -577,14 +849,14 @@ function app() {
       this.saving = true;
       try {
         const s = this.setup;
-        this.setup = await this.api('/api/setup', {providers: s.providers, agent: s.agent, mindwire: s.mindwire, embedding: s.embedding, image: s.image});
-        this.savedEmbed = this.setup.embedding;
-        this.savedSetup = 'Saved'; setTimeout(() => this.savedSetup = '', 2500);
+        this.setup = await this.api('/api/setup', {providers: s.providers, agent: s.agent, mindwire: s.mindwire, embedding: s.embedding, image: s.image, stt: s.stt || '', tts: s.tts || ''});
+        this.savedEmbed = this.setup.embedding; this.setupSnap = this.setupCore();
+        this.toast('Models saved', 'ok'); this.loadCredits(true);
       } finally { this.saving = false; }
     },
     async setRole() {
       this.fixEfforts();
-      try { this.setup = await this.api('/api/role', {role: 'agent', model: this.setup.agent.model, effort: this.setup.agent.effort}); } catch (e) { this.loadSetup(); }
+      try { this.setup = await this.api('/api/role', {role: 'agent', model: this.setup.agent.model, effort: this.setup.agent.effort}); this.setupSnap = this.setupCore(); } catch (e) { this.loadSetup(); }
     },
     hint() {
       const reads = this.setup ? ['text'].concat(this.setup.agent_inputs.map(k => ({image: 'images', pdf: 'PDF'}[k] || k))) : [];

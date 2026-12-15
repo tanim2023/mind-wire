@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,6 +35,36 @@ func readJSON(r *http.Request) map[string]any {
 	m := map[string]any{}
 	json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20)).Decode(&m)
 	return m
+}
+
+// pageArgs reads ?page= (counted from 1) and ?size= (default 50, at most 200).
+// ok is false when no page was asked for: the caller then answers with a plain list, as before.
+func pageArgs(r *http.Request) (page, size int, ok bool) {
+	p := r.URL.Query().Get("page")
+	if p == "" {
+		return 0, 0, false
+	}
+	page, _ = strconv.Atoi(p)
+	size, _ = strconv.Atoi(r.URL.Query().Get("size"))
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 || size > 200 {
+		size = 50
+	}
+	return page, size, true
+}
+
+// paged answers one page of a table: counts the matching rows, keeps the page inside them, and reads it.
+// sel is everything before WHERE; where and args pick the rows; order sorts them.
+func (a *App) paged(w http.ResponseWriter, page, size int, sel, where, order string, args ...any) {
+	total := 0
+	a.db.QueryRow(`SELECT COUNT(*) FROM (`+sel+` WHERE `+where+`)`, args...).Scan(&total)
+	if last := max(1, (total+size-1)/size); page > last { // e.g. rows were deleted while the last page was open
+		page = last
+	}
+	rows := a.q(sel+` WHERE `+where+` ORDER BY `+order+` LIMIT ? OFFSET ?`, append(args, size, (page-1)*size)...)
+	writeJSON(w, map[string]any{"rows": rows, "total": total, "page": page, "size": size, "more": page*size < total})
 }
 
 func pathID(r *http.Request) int64 {
@@ -61,6 +92,10 @@ func (a *App) serveWeb(ln net.Listener) error {
 		}
 		if text == "" && len(atts) == 0 {
 			http.Error(w, "text or a file is required", 400)
+			return
+		}
+		if cur, _ := a.interject("web", text, atts, 0); cur != nil { // the agent is working: it gets the message and carries on
+			writeJSON(w, map[string]any{"run_id": cur.ID, "added": true})
 			return
 		}
 		run := a.startRun("web", text, "agent", atts...)
@@ -94,7 +129,12 @@ func (a *App) serveWeb(ln net.Listener) error {
 		var lastWeb, fresh int64
 		a.db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM messages WHERE channel='web'`).Scan(&lastWeb)
 		fresh, _ = strconv.ParseInt(a.setting("fresh_web", "0"), 10, 64)
-		writeJSON(w, map[string]any{"messages": msgs, "files": files, "more": more, "fresh": fresh > 0 && fresh >= lastWeb})
+		out := map[string]any{"messages": msgs, "files": files, "more": more, "fresh": fresh > 0 && fresh >= lastWeb}
+		// a task that is working right now: a page that was just (re)loaded picks it up and shows it live again
+		if cur := a.cur.Load(); cur != nil && before == 1<<62 {
+			out["running"] = map[string]any{"run": cur.ID, "channel": cur.Channel}
+		}
+		writeJSON(w, out)
 	})
 	// clear: empty the chat window (the history itself is kept). new: also start the next prompt without the last exchange.
 	mux.HandleFunc("POST /api/conversation", func(w http.ResponseWriter, r *http.Request) {
@@ -127,13 +167,30 @@ func (a *App) serveWeb(ln net.Listener) error {
 			tool_args, ok, is_final, duration_ms, prompt_tokens, completion_tokens, created_at FROM messages WHERE run_id=? AND role!='user' ORDER BY id`, pathID(r))})
 	})
 	mux.HandleFunc("GET /api/run/{id}/events", func(w http.ResponseWriter, r *http.Request) {
-		send := sse(w)
+		raw := sse(w)
+		var mu sync.Mutex
+		send := func(e Event) { mu.Lock(); raw(e); mu.Unlock() }
 		if st := a.hub.get(pathID(r)); st != nil {
+			// a run can be silent for minutes (a slow model, a long command): a ping keeps the connection open
+			over := make(chan struct{})
+			defer close(over)
+			go func() {
+				t := time.NewTicker(20 * time.Second)
+				defer t.Stop()
+				for {
+					select {
+					case <-over:
+						return
+					case <-t.C:
+						send(Event{"type": "ping"})
+					}
+				}
+			}()
 			st.follow(r.Context(), send)
 			return
 		}
 		// the run finished earlier: answer from the database
-		for _, row := range a.q(`SELECT status, answer, duration_ms, prompt_tokens, completion_tokens, context_tokens, llm_calls, tool_calls, tool_errors, mem_writes, ctx_nodes, cost FROM runs WHERE id=?`, pathID(r)) {
+		for _, row := range a.q(`SELECT status, error, answer, duration_ms, prompt_tokens, completion_tokens, context_tokens, llm_calls, tool_calls, tool_errors, mem_writes, ctx_nodes, cost FROM runs WHERE id=?`, pathID(r)) {
 			row["type"] = "done"
 			send(row)
 		}
@@ -244,9 +301,14 @@ func (a *App) serveWeb(ln net.Listener) error {
 		} else if c != "" {
 			where, args = "channel=?", []any{c}
 		}
-		writeJSON(w, a.q(`SELECT id, channel, substr(prompt,1,200) prompt, status, error, model, started_at, duration_ms, llm_calls,
+		sel := `SELECT id, channel, substr(prompt,1,200) prompt, status, error, model, started_at, duration_ms, llm_calls,
 			prompt_tokens, completion_tokens, context_tokens, tool_calls, tool_errors, ctx_nodes, ctx_tools, mem_writes, cost, cached_tokens
-			FROM runs WHERE `+where+` ORDER BY id DESC LIMIT 100`, args...))
+			FROM runs`
+		if page, size, ok := pageArgs(r); ok {
+			a.paged(w, page, size, sel, where, "id DESC", args...)
+			return
+		}
+		writeJSON(w, a.q(sel+` WHERE `+where+` ORDER BY id DESC LIMIT 100`, args...))
 	})
 	mux.HandleFunc("GET /api/run/{id}", func(w http.ResponseWriter, r *http.Request) {
 		runs := a.q(`SELECT * FROM runs WHERE id=?`, pathID(r))
@@ -280,26 +342,49 @@ func (a *App) serveWeb(ln net.Listener) error {
 	// ---- memory ----
 	mux.HandleFunc("GET /api/memory", func(w http.ResponseWriter, r *http.Request) {
 		q, kind := strings.TrimSpace(r.URL.Query().Get("q")), r.URL.Query().Get("kind")
+		page, size, paging := pageArgs(r)
 		if q != "" {
-			nodes, _ := a.mem.Search(r.Context(), Find{Query: q, K: 30, Kind: kind, Dead: true})
+			// A search is ranked, not counted: ask for one more than this page needs, to learn whether another page follows.
+			// The search itself returns at most 200 matches.
+			const most = 200
+			k := 30
+			if paging {
+				k = min(page*size+1, most)
+			}
+			nodes, _ := a.mem.Search(r.Context(), Find{Query: q, K: k, Kind: kind, Dead: true})
 			out := []map[string]any{}
 			for _, n := range nodes {
 				out = append(out, map[string]any{"id": n.ID, "kind": n.Kind, "title": n.Title, "body": clip(n.Body, 300), "status": n.Status,
 					"version": n.Version, "updated_at": n.UpdatedAt, "created_by": n.CreatedBy, "review": n.Review, "sim": n.Sim, "score": n.Score})
 			}
-			writeJSON(w, out)
+			if !paging {
+				writeJSON(w, out)
+				return
+			}
+			from := min((page-1)*size, len(out))
+			to := min(from+size, len(out))
+			writeJSON(w, map[string]any{"rows": out[from:to], "total": -1, "page": page, "size": size, "more": len(out) > to && to < most})
 			return
 		}
 		where, args := "1=1", []any{}
 		if kind != "" {
 			where, args = "kind=?", []any{kind}
 		}
-		writeJSON(w, a.q(`SELECT id, kind, title, substr(body,1,300) body, status, version, updated_at, created_by, review
-			FROM nodes WHERE `+where+` ORDER BY updated_at DESC LIMIT 200`, args...))
+		sel := `SELECT id, kind, title, substr(body,1,300) body, status, version, updated_at, created_by, review FROM nodes`
+		if paging {
+			a.paged(w, page, size, sel, where, "updated_at DESC, id DESC", args...)
+			return
+		}
+		writeJSON(w, a.q(sel+` WHERE `+where+` ORDER BY updated_at DESC LIMIT 200`, args...))
 	})
 	mux.HandleFunc("GET /api/node/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := pathID(r)
-		nodes := a.q(`SELECT id, kind, title, body, status, meta, version, source_msg_id, created_by, review, created_at, updated_at FROM nodes WHERE id=?`, id)
+		nodes := a.q(`SELECT id, kind, title, body, status, meta, version, source_msg_id, created_by, review, created_at, updated_at,
+			recalls, last_recalled, helped, misled FROM nodes WHERE id=?`, id)
+		if len(nodes) > 0 {
+			_, approved := a.kinds()[fmt.Sprint(nodes[0]["kind"])]
+			nodes[0]["kind_approved"] = approved || nodes[0]["kind"] == "working_state"
+		}
 		if len(nodes) == 0 {
 			http.Error(w, "not found", 404)
 			return
@@ -402,12 +487,39 @@ func (a *App) serveWeb(ln net.Listener) error {
 				}
 			}
 		}
-		ids, err := a.llm.ListModels(r.Context(), c)
+		list, err := a.llm.ListModelInfo(r.Context(), c)
 		if err != nil {
 			writeJSON(w, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, map[string]any{"models": ids})
+		writeJSON(w, map[string]any{"models": list})
+	})
+	// what is left to spend at each provider, where the provider says so (see catalog.go)
+	mux.HandleFunc("GET /api/credits", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, a.credits(r.Context(), r.URL.Query().Get("fresh") != ""))
+	})
+	// text to speech, used by the agent itself from the shell (see the skill "Speak")
+	mux.HandleFunc("POST /api/speech", func(w http.ResponseWriter, r *http.Request) {
+		m := readJSON(r)
+		p, err := a.speak(r.Context(), sArg(m, "text"), sArg(m, "voice"), sArg(m, "name"))
+		if err != nil {
+			w.WriteHeader(400)
+			writeJSON(w, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"saved": p, "note": "The file is in the outbox and will be delivered with your answer."})
+	})
+	// an answer read aloud for the web chat's Listen button: the audio itself comes back
+	mux.HandleFunc("POST /api/say", func(w http.ResponseWriter, r *http.Request) {
+		f, err := a.say(r.Context(), sArg(readJSON(r), "text"), "", "mp3")
+		if err != nil {
+			w.WriteHeader(400)
+			writeJSON(w, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", f.Mime)
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		http.ServeFile(w, r, f.Path)
 	})
 	// image generation, used by the agent itself from the shell (see the skill "Generate an image")
 	mux.HandleFunc("POST /api/image", func(w http.ResponseWriter, r *http.Request) {
@@ -486,7 +598,8 @@ func (a *App) serveWeb(ln net.Listener) error {
 	})
 	mux.HandleFunc("POST /v1/chat/completions", a.openAIChat)
 
-	return http.Serve(ln, a.guard(a.auth(mux)))
+	a.srv = &http.Server{Handler: a.guard(a.auth(mux)), ReadHeaderTimeout: 20 * time.Second}
+	return a.srv.Serve(ln)
 }
 
 // runMemory is the small picture of one run's memory: what was recalled into its starting context, what the
@@ -574,7 +687,7 @@ func (a *App) health(ctx context.Context) []map[string]any {
 		out = append(out, map[string]any{"name": name, "state": state, "detail": detail})
 	}
 	// every provider in use is asked once which models it offers; each job's model is then looked up in that list
-	jobs := [][2]string{{"Agent model", "agent"}, {"Mind-wire model", "mindwire"}, {"Embedding model", "embedding"}, {"Image model", "image"}}
+	jobs := [][2]string{{"Agent model", "agent"}, {"Mind-wire model", "mindwire"}, {"Embedding model", "embedding"}, {"Image model", "image"}, {"Speech-to-text model", "stt"}, {"Text-to-speech model", "tts"}}
 	offered, failed, plain := map[string][]string{}, map[string]string{}, map[string]bool{}
 	for _, j := range jobs {
 		u := a.use(j[1])

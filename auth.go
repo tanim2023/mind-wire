@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -24,32 +25,70 @@ const (
 	passIter      = 210000
 )
 
+// loginGuard slows down password guessing, separately for each address the attempts come from, so that
+// someone guessing on the network cannot lock the owner out.
 type loginGuard struct {
-	mu    sync.Mutex
-	fails int
-	until time.Time // no attempts are accepted before this time
+	mu  sync.Mutex
+	ips map[string]*loginTries
 }
 
-// allowed says whether a password may be tried now; wait is how long to wait otherwise.
-func (g *loginGuard) allowed() (bool, time.Duration) {
+type loginTries struct {
+	fails int
+	until time.Time // no attempts are accepted from this address before this time
+}
+
+// clientIP is the address a request comes from. A reverse proxy on this machine is believed about the address
+// it forwards for; nobody else is.
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if f := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]); f != "" {
+			return f
+		}
+	}
+	return host
+}
+
+// allowed says whether a password may be tried from this address now; wait is how long to wait otherwise.
+func (g *loginGuard) allowed(ip string) (bool, time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if d := time.Until(g.until); d > 0 {
-		return false, d
+	if t := g.ips[ip]; t != nil {
+		if d := time.Until(t.until); d > 0 {
+			return false, d
+		}
 	}
 	return true, 0
 }
 
-// result records one attempt. Every wrong password after the fifth in a row locks sign-in for a minute.
-func (g *loginGuard) result(ok bool) {
+// result records one attempt. Every wrong password after the fifth in a row locks sign-in from that address for a minute.
+func (g *loginGuard) result(ip string, ok bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if ok {
-		g.fails = 0
+		delete(g.ips, ip)
 		return
 	}
-	if g.fails++; g.fails >= 5 {
-		g.until = time.Now().Add(time.Minute)
+	if g.ips == nil {
+		g.ips = map[string]*loginTries{}
+	}
+	if len(g.ips) > 5000 { // forget addresses whose lock has run out, so the list cannot grow without end
+		for k, t := range g.ips {
+			if time.Now().After(t.until) {
+				delete(g.ips, k)
+			}
+		}
+	}
+	t := g.ips[ip]
+	if t == nil {
+		t = &loginTries{}
+		g.ips[ip] = t
+	}
+	if t.fails++; t.fails >= 5 {
+		t.until = time.Now().Add(time.Minute)
 	}
 }
 
@@ -127,11 +166,12 @@ func (a *App) signedIn(r *http.Request) bool {
 	if subtle.ConstantTimeCompare([]byte(p), []byte(a.localKey)) == 1 {
 		return true
 	}
-	if ok, _ := a.login.allowed(); !ok {
+	ip := clientIP(r)
+	if ok, _ := a.login.allowed(ip); !ok {
 		return false
 	}
 	ok := a.checkPassword(p)
-	a.login.result(ok)
+	a.login.result(ip, ok)
 	return ok
 }
 
@@ -158,13 +198,14 @@ func (a *App) authRoutes(mux *http.ServeMux) {
 			"from_config": a.setting("web_pass", "") == "" && a.cfg.WebPassword != ""})
 	})
 	mux.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
-		if ok, wait := a.login.allowed(); !ok {
+		ip := clientIP(r)
+		if ok, wait := a.login.allowed(ip); !ok {
 			http.Error(w, "Too many wrong attempts. Try again in "+strconv.Itoa(int(wait.Seconds())+1)+" seconds.", http.StatusTooManyRequests)
 			return
 		}
 		pw, _ := readJSON(r)["password"].(string)
 		ok := a.checkPassword(pw)
-		a.login.result(ok)
+		a.login.result(ip, ok)
 		if !ok {
 			time.Sleep(600 * time.Millisecond)
 			http.Error(w, "Wrong password.", http.StatusUnauthorized)
@@ -183,18 +224,22 @@ func (a *App) authRoutes(mux *http.ServeMux) {
 		cur, _ := m["current"].(string)
 		next, _ := m["new"].(string)
 		if a.hasPassword() {
-			if ok, _ := a.login.allowed(); !ok {
+			if ok, _ := a.login.allowed(clientIP(r)); !ok {
 				http.Error(w, "Too many wrong attempts. Try again in a minute.", http.StatusTooManyRequests)
 				return
 			}
 			ok := a.checkPassword(cur)
-			a.login.result(ok)
+			a.login.result(clientIP(r), ok)
 			if !ok {
 				http.Error(w, "The current password is wrong.", http.StatusForbidden)
 				return
 			}
 		}
 		if next == "" {
+			if !a.localOnly() && a.cfg.WebPassword == "" {
+				http.Error(w, "The page is open to other machines, so it must keep a password. Change it instead of removing it.", 400)
+				return
+			}
 			a.setSetting("web_pass", "")
 		} else if len(next) < 8 {
 			http.Error(w, "Use at least 8 characters.", 400)
@@ -207,4 +252,10 @@ func (a *App) authRoutes(mux *http.ServeMux) {
 		a.setSession(w, r, a.hasPassword())
 		writeJSON(w, map[string]any{"ok": true, "password_set": a.hasPassword()})
 	})
+}
+
+// localOnly says whether the page listens on this machine only.
+func (a *App) localOnly() bool {
+	lh, _, _ := net.SplitHostPort(a.cfg.Listen)
+	return isLoopback(lh)
 }

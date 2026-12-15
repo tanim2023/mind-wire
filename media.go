@@ -158,6 +158,9 @@ func (a *App) prepareInputs(r *Run, prompt string) string {
 			notes = append(notes, fmt.Sprintf("- %s (%s, %s)", rel, f.Mime, sizeText(f.Size)))
 		}
 	}
+	if strings.TrimSpace(prompt) == "" && len(r.Media) > 0 { // a photo sent with no words, as people do on Telegram
+		notes = append(notes, "The user sent this with no text: look at it and respond to what it shows.")
+	}
 	full := strings.TrimSpace(prompt) + "\n\n[Attached files, saved in the workspace:\n" + strings.Join(notes, "\n") + "]"
 	a.db.Exec(`UPDATE runs SET prompt=? WHERE id=?`, full, r.ID)
 	a.db.Exec(`UPDATE messages SET content=? WHERE id=?`, full, r.UserMsgID)
@@ -190,8 +193,16 @@ func (a *App) writeTranscribeScript() (string, error) {
 	return script, nil
 }
 
-// transcribe runs speech-to-text locally with faster-whisper through uv (no cloud service involved).
+// transcribe turns speech into text: with the speech-to-text model chosen in Settings, or else on this machine with
+// faster-whisper through uv (no cloud service involved).
 func (a *App) transcribe(ctx context.Context, path string) (string, error) {
+	if u := a.use("stt"); u.OK { // a speech-to-text model is chosen in Settings: ask it, and fall back to this machine
+		text, err := a.transcribeRemote(ctx, u, path)
+		if err == nil {
+			return text, nil
+		}
+		log.Printf("speech-to-text with %s failed, transcribing on this machine instead: %v", u.Model, err)
+	}
 	script, err := a.writeTranscribeScript()
 	if err != nil {
 		return "", err

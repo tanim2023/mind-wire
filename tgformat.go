@@ -75,35 +75,53 @@ func tgPre(text, lang string, limit int) []string {
 	return out
 }
 
-// tgTable lines up the cells of a markdown table in a fixed-width block, since Telegram has no tables.
-func tgTable(rows []string, limit int) []string {
+// tgTable turns a markdown table into short lines that read well on a phone, since Telegram has no tables and
+// a fixed-width block wraps into noise on a narrow screen. Two columns become "name: value" lines; more columns
+// become one small card for each row, with the column names as labels.
+func tgTable(rows []string) []string {
 	var cells [][]string
-	var width []int
 	for _, r := range rows {
 		if tgSepRow.MatchString(r) {
 			continue
 		}
 		cs := strings.Split(strings.Trim(strings.TrimSpace(r), "|"), "|")
 		for i := range cs {
-			cs[i] = strings.TrimSpace(strings.NewReplacer("**", "", "`", "").Replace(cs[i]))
-			if i >= len(width) {
-				width = append(width, 0)
-			}
-			width[i] = max(width[i], utf8.RuneCountInString(cs[i]))
+			cs[i] = strings.TrimSpace(cs[i])
 		}
 		cells = append(cells, cs)
 	}
-	var sb strings.Builder
-	for _, cs := range cells {
-		for i, c := range cs {
-			if i > 0 {
-				sb.WriteString(" │ ")
-			}
-			sb.WriteString(c + strings.Repeat(" ", width[i]-utf8.RuneCountInString(c)))
+	if len(cells) < 2 { // only a header, or one loose row
+		var out []string
+		for _, cs := range cells {
+			out = append(out, tgInline(strings.Join(cs, " · ")))
 		}
-		sb.WriteString("\n")
+		return out
 	}
-	return tgPre(sb.String(), "", limit)
+	head, bold := cells[0], func(c string) string { return "<b>" + tgInline(strings.ReplaceAll(c, "**", "")) + "</b>" }
+	var out []string
+	for _, cs := range cells[1:] {
+		if len(head) <= 2 {
+			line := "• " + bold(cs[0])
+			if len(cs) > 1 && cs[1] != "" {
+				line += ": " + tgInline(cs[1])
+			}
+			out = append(out, line)
+			continue
+		}
+		card := bold(cs[0])
+		for i := 1; i < len(cs); i++ {
+			if cs[i] == "" {
+				continue
+			}
+			label := ""
+			if i < len(head) && head[i] != "" {
+				label = tgInline(strings.ReplaceAll(head[i], "**", "")) + ": "
+			}
+			card += "\n   " + label + tgInline(cs[i])
+		}
+		out = append(out, card, "")
+	}
+	return out
 }
 
 // tgMessages turns a markdown answer into Telegram HTML, split into messages that fit Telegram's size limit.
@@ -129,14 +147,25 @@ func tgMessages(md string) []string {
 				rows = append(rows, lines[i])
 			}
 			i--
-			blocks = append(blocks, tgTable(rows, limit)...)
+			blocks = append(blocks, tgTable(rows)...)
+		case strings.HasPrefix(trim, ">"): // quoted lines become one Telegram quote
+			var q []string
+			for ; i < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i]), ">"); i++ {
+				q = append(q, tgInline(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i]), ">"))))
+			}
+			i--
+			blocks = append(blocks, "<blockquote>"+strings.Join(q, "\n")+"</blockquote>")
 		case tgRule.MatchString(line):
-			blocks = append(blocks, "──────────")
+			blocks = append(blocks, "")
 		case tgHead.MatchString(line):
 			blocks = append(blocks, "<b>"+tgInline(tgHead.FindStringSubmatch(line)[1])+"</b>")
 		case tgBullet.MatchString(line):
 			m := tgBullet.FindStringSubmatch(line)
-			blocks = append(blocks, m[1]+"• "+tgInline(m[2]))
+			if m[1] != "" { // a nested item: a small indent survives on a phone, a deep one does not
+				blocks = append(blocks, "   ◦ "+tgInline(m[2]))
+			} else {
+				blocks = append(blocks, "• "+tgInline(m[2]))
+			}
 		default:
 			for r := []rune(line); len(r) > limit; r = []rune(line) { // a very long paragraph
 				blocks = append(blocks, tgInline(string(r[:limit])))
@@ -151,6 +180,9 @@ func tgMessages(md string) []string {
 		if cur.Len() > 0 && utf8.RuneCountInString(cur.String())+utf8.RuneCountInString(b) > limit {
 			out = append(out, strings.TrimSpace(cur.String()))
 			cur.Reset()
+		}
+		if b == "" && (cur.Len() == 0 || strings.HasSuffix(cur.String(), "\n\n")) {
+			continue // never more than one empty line in a row, and none at the top of a message
 		}
 		cur.WriteString(b + "\n")
 	}

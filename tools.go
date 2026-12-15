@@ -24,7 +24,7 @@ type ToolDef struct {
 }
 
 var agentTools = []string{"search_memory", "add_memory", "update_memory", "search_history", "reminder", "bash"}
-var mindwireTools = []string{"search_memory", "add_memory", "update_memory", "read_run", "set_working_state"}
+var mindwireTools = []string{"search_memory", "add_memory", "update_memory", "read_run", "set_working_state", "rate_memory", "review_kind"}
 
 // mwTools is mind-wire's tool list: with the graph index it can also ask the graph questions in Cypher.
 func (a *App) mwTools() []string {
@@ -152,6 +152,7 @@ func runCmd(ctx context.Context, timeout time.Duration, dir, stdin, name string,
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), cmdEnv...)
 	cmd.WaitDelay = 3 * time.Second
+	killTree(cmd)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -221,19 +222,25 @@ func (a *App) Execute(ctx context.Context, r *Run, name, argsJSON string, allowe
 func (a *App) initTools() {
 	a.tools = map[string]*ToolDef{}
 
-	a.reg("search_memory", "Search your long-term memory (facts, people, projects, skills) by meaning and keywords. Returns the best matches with a match score and their connections. Give node_ids instead of a query to walk the connections outward from those nodes.",
-		`{"type":"object","properties":{"query":{"type":"string"},"min_score":{"type":"integer","description":"lowest match score to return, 0-100, default 50"},"top":{"type":"integer","description":"how many matches, default 5, max 20"},"kind":{"type":"string","description":"optional: only this kind, e.g. skill, fact, preference, person, project, task_state"},"node_ids":{"type":"array","items":{"type":"integer"},"description":"walk the graph from these nodes instead of searching"},"depth":{"type":"integer","description":"hops to follow from node_ids, default 2, max 4"},"include_superseded":{"type":"boolean"}}}`,
+	a.reg("search_memory", "Search your long-term memory (facts, people, projects, skills) by meaning and keywords. Returns the best matches with a match score and their connections. Give node_ids instead of a query to walk the connections outward from those nodes. To look over the whole of memory give list=true (every memory as one line, optionally one kind), and to find what needs tidying give audit=true (unconnected memories, connections to superseded ones, duplicates).",
+		`{"type":"object","properties":{"query":{"type":"string"},"min_score":{"type":"integer","description":"lowest match score to return, 0-100, default 50"},"top":{"type":"integer","description":"how many matches, default 5, max 20"},"kind":{"type":"string","description":"optional: only this kind, e.g. skill, rule, fact, preference, person, project, task_state"},"node_ids":{"type":"array","items":{"type":"integer"},"description":"walk the graph from these nodes instead of searching"},"depth":{"type":"integer","description":"hops to follow from node_ids, default 2, max 4"},"include_superseded":{"type":"boolean"},"list":{"type":"boolean","description":"list every memory as one line instead of searching; kind and include_superseded apply"},"page":{"type":"integer","description":"page of the list, default 1"},"audit":{"type":"boolean","description":"report what in the graph looks out of order"}}}`,
 		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
 			if ids := idList(args["node_ids"]); len(ids) > 0 {
 				return a.mem.Traverse(ids, iArg(args, "depth", 2), sArg(args, "relation")), nil
 			}
+			inc, _ := args["include_superseded"].(bool)
+			if on, _ := args["audit"].(bool); on {
+				return a.mem.Audit(), nil
+			}
+			if on, _ := args["list"].(bool); on {
+				return a.mem.List(normKind(sArg(args, "kind")), inc, iArg(args, "page", 1)), nil
+			}
 			q := strings.TrimSpace(sArg(args, "query"))
 			if q == "" {
-				return "", fmt.Errorf("give a query, or node_ids to walk the graph")
+				return "", fmt.Errorf("give a query, node_ids to walk the graph, list=true to see every memory, or audit=true")
 			}
-			inc, _ := args["include_superseded"].(bool)
 			minScore := float64(min(max(iArg(args, "min_score", a.cfg.RecallMinScore), 0), 100))
-			nodes, err := a.mem.Search(ctx, Find{Query: q, K: min(max(iArg(args, "top", a.cfg.RecallTop), 1), 20), Kind: sArg(args, "kind"), Dead: inc, Min: minScore})
+			nodes, err := a.mem.Search(ctx, Find{Query: q, K: min(max(iArg(args, "top", a.cfg.RecallTop), 1), 20), Kind: normKind(sArg(args, "kind")), Dead: inc, Min: minScore})
 			if err != nil {
 				return "", err
 			}
@@ -241,14 +248,19 @@ func (a *App) initTools() {
 				return fmt.Sprintf("no memory matches at %d%% or more. Try other words or a lower min_score.", int(minScore)), nil
 			}
 			var sb strings.Builder
+			var ids []int64
 			for _, n := range nodes {
 				r.touch(n.ID, "found")
+				ids = append(ids, n.ID)
 				sb.WriteString(a.mem.Format(n, 12, 800) + "\n")
+			}
+			if r.By == "agent" { // mind-wire's own look-ups are not use
+				a.mem.Recalled(ids)
 			}
 			return sb.String(), nil
 		})
 
-	a.reg("add_memory", "Store new memories and/or connections. A node has a name (short, specific, self-contained), a description (the details), a kind (fact, preference, person, project, decision, skill, task_state, ...) and optional meta data. A connection joins two nodes by id, or by the ref of a node created in the same call. A node that already exists is not duplicated: its id is returned so you can update it.",
+	a.reg("add_memory", "Store new memories and/or connections. A node has a name (short, specific, self-contained), a description (the details), a kind (fact, preference, person, project, decision, skill, rule, task_state, or a new kind of your own when none fits) and optional meta data. A connection joins two nodes by id, or by the ref of a node created in the same call. A node that already exists is not duplicated: its id is returned so you can update it.",
 		`{"type":"object","properties":{"nodes":{"type":"array","items":{"type":"object","properties":{"ref":{"type":"string","description":"temporary name to use in connections"},"kind":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"meta":{"type":"object","description":"optional extra fields, e.g. date, source, importance"}},"required":["name"]}},"connections":{"type":"array","items":{"type":"object","properties":{"from":{"description":"node id or ref"},"to":{"description":"node id or ref"},"relation":{"type":"string","description":"e.g. works_at, part_of, caused_by, prefers, contradicts"}},"required":["from","to","relation"]}}}}`,
 		toolAddMemory)
 
@@ -338,8 +350,8 @@ func (a *App) initTools() {
 			return "", fmt.Errorf("action must be add, list or cancel")
 		})
 
-	a.reg("bash", "Run a shell command in the workspace folder. This is your one tool for acting: files, Python (uv run), web requests (curl), git, and anything installed on the machine. Returns combined stdout and stderr.",
-		`{"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","description":"default 120, max 1800"}},"required":["command"]}`,
+	a.reg("bash", "Run a shell command in the workspace folder. This is your one tool for acting: files, Python (uv run), web requests (curl), git, and anything installed on the machine. Returns combined stdout and stderr. Give each call a short name that says what it is for: the user sees the name while the command runs.",
+		`{"type":"object","properties":{"command":{"type":"string"},"name":{"type":"string","description":"what this command is for, in two to four words, e.g. \"website dev\", \"browser run\", \"python test\", \"fetch prices\". Use the same name for the commands of one piece of work."},"timeout_seconds":{"type":"integer","description":"default 120, max 1800"}},"required":["command"]}`,
 		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
 			cmd := sArg(args, "command")
 			if cmd == "" {
@@ -381,6 +393,35 @@ func (a *App) initTools() {
 		`{"type":"object","properties":{"query":{"type":"string","description":"one MATCH ... RETURN statement, e.g. MATCH (m:Memory) WHERE m.status = 'active' AND NOT (m)-[:LINK]-() RETURN m.id, m.kind, m.title LIMIT 30"}},"required":["query"]}`,
 		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
 			return a.mem.Cypher(ctx, first(args, "query", "cypher"))
+		})
+
+	a.reg("rate_memory", "Record how a memory, skill or rule did in use. 'misled' when it caused a wrong answer or a failed task (the user corrected the agent, or a run failed by following it); 'helped' when it clearly made a task work. This is its track record: it moves the memory up or down in search and does not change its text. Fix the text with update_memory as well when it is wrong.",
+		`{"type":"object","properties":{"id":{"type":"integer"},"outcome":{"type":"string","enum":["helped","misled"]},"reason":{"type":"string","description":"what happened, in a few words, with the run or message it showed in"}},"required":["id","outcome","reason"]}`,
+		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
+			id, ok := toID(args["id"])
+			if !ok {
+				return "", fmt.Errorf("id is required")
+			}
+			out := sArg(args, "outcome")
+			if out != "helped" && out != "misled" {
+				return "", fmt.Errorf("outcome must be helped or misled")
+			}
+			weight := 1
+			if out == "misled" {
+				weight = 2 // a mistake that was noticed says more than a task that went well
+			}
+			if err := a.mem.Rate(id, out == "helped", weight); err != nil {
+				return "", err
+			}
+			r.touch(id, "found")
+			n, _ := a.mem.Get(id)
+			return fmt.Sprintf("#%d %s: now helped %d, misled %d", id, out, n.Helped, n.Misled), nil
+		})
+
+	a.reg("review_kind", "Decide on a kind of memory. The agent may store a memory under a new kind of its own; you approve the kind with a one-sentence meaning (it is then offered to the agent from now on), or rename it: every memory of that kind moves to an approved kind. Rename also merges two kinds that mean the same.",
+		`{"type":"object","properties":{"kind":{"type":"string"},"action":{"type":"string","enum":["approve","rename"]},"meaning":{"type":"string","description":"approve: what belongs under this kind, one short sentence"},"into":{"type":"string","description":"rename: the approved kind the memories move to"}},"required":["kind","action"]}`,
+		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
+			return a.reviewKind(ctx, r, sArg(args, "kind"), sArg(args, "action"), sArg(args, "meaning"), sArg(args, "into"))
 		})
 
 	a.reg("set_working_state", "Replace the always-visible working state: current goals, open threads, pending follow-ups and key standing facts about the user. Keep it under 1200 characters.",

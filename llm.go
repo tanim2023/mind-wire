@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,7 +72,12 @@ type ChatResult struct {
 	Reasoning string
 	Usage     Usage
 	Duration  time.Duration
+	Finish    string // the server's finish_reason: "stop", "tool_calls", "length" (output limit reached), ...
 }
+
+// errCutOff is returned, together with what had arrived, when the stream stopped without the server saying the
+// answer was finished: the connection dropped in the middle.
+var errCutOff = errors.New("the connection to the model dropped before the answer was complete")
 
 var httpc = &http.Client{Timeout: 15 * time.Minute}
 
@@ -86,9 +94,7 @@ func (l *LLM) post(ctx context.Context, c Conn, path string, body any, out any) 
 		}
 		req, _ := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.BaseURL, "/")+path, bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
-		if c.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+c.APIKey)
-		}
+		setAuth(req, c)
 		resp, err := httpc.Do(req)
 		if err != nil {
 			lastErr = err
@@ -108,8 +114,36 @@ func (l *LLM) post(ctx context.Context, c Conn, path string, body any, out any) 
 	return lastErr
 }
 
-// Chat streams one completion. on(kind, text) receives "delta" (answer text) and "thinking" pieces as they arrive.
-func (l *LLM) Chat(ctx context.Context, u Use, msgs []Msg, tools []json.RawMessage, on func(kind, text string)) (*ChatResult, error) {
+// How long the model may stay silent before the request is given up: before its first sign of life (a local
+// model may have to load, and reads a long prompt slowly) and between two pieces of its answer.
+var (
+	firstWait = 10 * time.Minute
+	idleWait  = 5 * time.Minute
+)
+
+// Chat streams one completion. on(kind, text) receives "delta" (answer text) and "thinking" pieces as they arrive. A server that accepts the request and then sends nothing would otherwise keep
+// the task, and the user, waiting for as long as the connection stays open.
+func (l *LLM) Chat(parent context.Context, u Use, msgs []Msg, tools []json.RawMessage, on func(kind, text string)) (*ChatResult, error) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	var stalled atomic.Bool
+	wait := firstWait
+	wd := time.AfterFunc(wait, func() { stalled.Store(true); cancel() })
+	defer wd.Stop()
+	alive := func(first bool) {
+		if wait = idleWait; first {
+			wait = firstWait
+		}
+		wd.Reset(wait)
+	}
+	res, err := l.chatStream(ctx, u, msgs, tools, on, alive)
+	if stalled.Load() && parent.Err() == nil && err != nil && !errors.Is(err, errCutOff) {
+		return nil, fmt.Errorf("the model %s sent nothing for %d minutes, so I stopped waiting. Its server may be overloaded or stuck", u.Model, int(wait.Minutes()))
+	}
+	return res, err
+}
+
+func (l *LLM) chatStream(ctx context.Context, u Use, msgs []Msg, tools []json.RawMessage, on func(kind, text string), alive func(first bool)) (*ChatResult, error) {
 	if !u.OK {
 		return nil, fmt.Errorf("no chat model is chosen. Pick one in Settings")
 	}
@@ -133,11 +167,10 @@ func (l *LLM) Chat(ctx context.Context, u Use, msgs []Msg, tools []json.RawMessa
 			case <-time.After(time.Duration(attempt*3) * time.Second):
 			}
 		}
+		alive(true)
 		req, _ := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.BaseURL, "/")+"/chat/completions", bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
-		if c.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+c.APIKey)
-		}
+		setAuth(req, c)
 		r, err := httpc.Do(req)
 		if err != nil {
 			lastErr = err
@@ -162,14 +195,18 @@ func (l *LLM) Chat(ctx context.Context, u Use, msgs []Msg, tools []json.RawMessa
 	res := &ChatResult{Msg: Msg{Role: "assistant"}}
 	var content, reasoning strings.Builder
 	slot := map[int]int{} // stream index -> position in res.Msg.ToolCalls
-	gotChunk := false
+	gotChunk, sawDone := false, false
 	rd := bufio.NewReaderSize(resp.Body, 1<<16)
 	for {
 		line, err := rd.ReadString('\n')
+		if err == nil {
+			alive(false)
+		}
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "data:") {
 			data := strings.TrimSpace(line[5:])
 			if data == "[DONE]" {
+				sawDone = true
 				break
 			}
 			var ch struct {
@@ -187,6 +224,7 @@ func (l *LLM) Chat(ctx context.Context, u Use, msgs []Msg, tools []json.RawMessa
 							} `json:"function"`
 						} `json:"tool_calls"`
 					} `json:"delta"`
+					FinishReason string `json:"finish_reason"`
 				} `json:"choices"`
 				Usage *Usage `json:"usage"`
 				Error any    `json:"error"`
@@ -201,6 +239,9 @@ func (l *LLM) Chat(ctx context.Context, u Use, msgs []Msg, tools []json.RawMessa
 				}
 				for _, c := range ch.Choices {
 					d := c.Delta
+					if c.FinishReason != "" {
+						res.Finish = c.FinishReason
+					}
 					if th := d.Reasoning + d.ReasoningContent; th != "" {
 						reasoning.WriteString(th)
 						if on != nil {
@@ -262,6 +303,12 @@ func (l *LLM) Chat(ctx context.Context, u Use, msgs []Msg, tools []json.RawMessa
 		res.Usage.CompletionTokens = (content.Len() + reasoning.Len()) / 4
 	}
 	res.Duration = time.Since(t0)
+	if !sawDone && res.Finish == "" { // neither the end marker nor a finish reason: the stream broke off
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return res, errCutOff
+	}
 	return res, nil
 }
 
@@ -272,6 +319,8 @@ func (l *LLM) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 
 // EmbedWith embeds with explicit settings, so new settings can be tested before they are saved.
 func (l *LLM) EmbedWith(ctx context.Context, c Conn, texts []string) ([][]float32, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute) // an embedding takes seconds; a server that hangs must not hold a task
+	defer cancel()
 	body := map[string]any{"model": c.EmbedModel, "input": texts}
 	if c.EmbedDims > 0 {
 		body["dimensions"] = c.EmbedDims
@@ -320,37 +369,32 @@ func (l *LLM) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
 	return l.EmbedOne(ctx, l.app.conn().QueryPrefix+text)
 }
 
-// ListModels asks the server which models it offers.
+// isAnthropic reports whether a base URL is Anthropic's own API (https://api.anthropic.com/v1).
+func isAnthropic(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	return err == nil && strings.EqualFold(u.Hostname(), "api.anthropic.com")
+}
+
+// setAuth puts the API key on a request. Every OpenAI-compatible server reads "Authorization: Bearer". Anthropic's
+// chat endpoint does too, but its model list is its native API, which wants the key in x-api-key and a version
+// header, so those are sent as well when the server is Anthropic's.
+func setAuth(req *http.Request, c Conn) {
+	if c.APIKey == "" {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	if isAnthropic(c.BaseURL) {
+		req.Header.Set("x-api-key", c.APIKey)
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
+}
+
+// ListModels asks the server which models it offers, by name.
 func (l *LLM) ListModels(ctx context.Context, c Conn) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(c.BaseURL, "/")+"/models", nil)
-	if err != nil {
-		return nil, err
-	}
-	if c.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.APIKey)
-	}
-	resp, err := httpc.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, clip(string(rb), 200))
-	}
-	var out struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(rb, &out); err != nil {
-		return nil, fmt.Errorf("not an OpenAI-compatible /models answer")
-	}
+	list, err := l.ListModelInfo(ctx, c)
 	ids := []string{}
-	for _, d := range out.Data {
-		ids = append(ids, d.ID)
+	for _, m := range list {
+		ids = append(ids, m.ID)
 	}
-	return ids, nil
+	return ids, err
 }

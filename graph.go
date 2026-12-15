@@ -71,6 +71,11 @@ func (m *Memory) graphDim() int {
 
 func (m *Memory) graphOn() bool { return m.g != nil && m.gready.Load() }
 
+// indexSearch says whether vector search goes through the index. Below graph_search_min memories it does not:
+// comparing the query with every vector in RAM gives the same result in well under a millisecond, and it keeps
+// the engine, whose crashes take the whole process down and cannot be caught, out of the path of every prompt.
+func (m *Memory) indexSearch() bool { return m.graphOn() && !m.inRAM.Load() }
+
 // graphState describes the index for the health page.
 func (m *Memory) graphState() (state, detail string) {
 	if openGraph == nil {
@@ -92,6 +97,9 @@ func (m *Memory) graphState() (state, detail string) {
 	m.app.db.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&nodes)
 	m.app.db.QueryRow(`SELECT COUNT(*) FROM edges`).Scan(&edges)
 	d := fmt.Sprintf("%s, %d memories and %d connections, %d-number vectors", g.Name(), nodes, edges, g.Dim())
+	if m.inRAM.Load() {
+		d += fmt.Sprintf(". Vector search runs in RAM (under %d memories); the index serves graph queries", m.app.cfg.GraphSearchMin)
+	}
 	if e != "" {
 		return "warn", d + ". Last problem: " + e
 	}
@@ -130,6 +138,18 @@ func (m *Memory) graphOpen() {
 	m.gerr.Store("")
 }
 
+// graphClose closes the index file in order (at shutdown); search no longer uses it afterwards.
+func (m *Memory) graphClose() {
+	m.gready.Store(false)
+	m.gmu.Lock()
+	defer m.gmu.Unlock()
+	if m.g != nil {
+		m.g.Close()
+		m.g = nil
+		os.Remove(m.graphPath() + ".open") // closed in order: the file can be trusted at the next start
+	}
+}
+
 func removeGraphFiles(path string) {
 	for _, p := range []string{path, path + ".wal", path + ".shadow", path + ".tmp"} {
 		os.RemoveAll(p)
@@ -140,6 +160,24 @@ func removeGraphFiles(path string) {
 // or a few writes lost in a crash) is fixed at once; a large one (first start, a copied data folder) is built
 // in the background while search uses the vectors in RAM.
 func (m *Memory) graphStart() {
+	if openGraph != nil {
+		// The engine can crash the whole process on an index file that was left half-written, and such a crash
+		// cannot be caught. So the index is only trusted when the last run closed it in order: a marker file is
+		// written while it is open and removed on a clean close. Otherwise it is built again from SQLite.
+		mark := m.graphPath() + ".open"
+		_, err := os.Stat(mark)
+		if unclean, first := err == nil, m.app.setting("graph_marker", "") == ""; unclean || first {
+			if _, err := os.Stat(m.graphPath()); err == nil {
+				log.Printf("graph index: it was not closed in order last time, so it is built again from the database")
+			}
+			removeGraphFiles(m.graphPath())
+			m.app.setSetting("graph_marker", "1")
+		}
+		os.WriteFile(mark, []byte("the graph index is open; if this file is still here at the next start, the index is rebuilt\n"), 0o644)
+	}
+	var count int
+	m.app.db.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&count)
+	m.inRAM.Store(count < m.app.cfg.GraphSearchMin)
 	m.graphOpen()
 	if m.g == nil {
 		m.load(true)
@@ -159,7 +197,7 @@ func (m *Memory) graphStart() {
 		nodes, edges, _ = m.graphDiff()
 	}
 	if len(nodes)+len(edges) <= 300 {
-		m.load(false)
+		m.load(m.inRAM.Load())
 		m.graphApply(nodes, edges)
 		m.gready.Store(true)
 		log.Printf("graph index: %s ready (%d changes applied)", m.g.Name(), len(nodes)+len(edges))
@@ -178,9 +216,11 @@ func (m *Memory) graphStart() {
 // graphReady switches search over to the index and frees the vectors held in RAM.
 func (m *Memory) graphReady() {
 	m.gready.Store(true)
-	m.mu.Lock()
-	m.vecs = map[int64][]float32{}
-	m.mu.Unlock()
+	if !m.inRAM.Load() {
+		m.mu.Lock()
+		m.vecs = map[int64][]float32{}
+		m.mu.Unlock()
+	}
 	m.app.hub.publish(Event{"type": "graph", "ready": true})
 }
 

@@ -126,6 +126,9 @@ func repeatText(rep int64, until string, maxRuns, fired int64) string {
 func (a *App) runSchedule(id int64, title, prompt string, due bool) {
 	text := fmt.Sprintf("[Reminder #%d \"%s\" is due now. It was set earlier, with this note about what to check and do. Carry it out and write the message the user should receive.]\n%s", id, title, prompt)
 	ans, runID, err := a.Handle("schedule", text)
+	if a.closing.Load() {
+		return // shut down in the middle: the reminder stays marked as running and is carried out at the next start
+	}
 	if err != nil && due && !errors.Is(err, context.Canceled) {
 		log.Printf("scheduled task #%d failed (%v): trying once more in 5 minutes", id, err)
 		time.Sleep(5 * time.Minute)

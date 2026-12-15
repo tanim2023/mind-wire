@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode"
 )
 
@@ -21,10 +22,12 @@ type Memory struct {
 	vecs map[int64][]float32 // empty while the graph index is in use
 	dead map[int64]bool      // superseded nodes: kept, but left out of normal search so they cannot crowd out live ones
 	kind map[int64]string
+	trk  map[int64]track // what each memory has shown in use, for ranking
 
 	g      GraphIndex   // nil when there is none
 	gmu    sync.Mutex   // one writer to the index at a time
 	gready atomic.Bool  // the index agrees with SQLite and search may use it
+	inRAM  atomic.Bool  // vectors are kept in RAM and searched there even though there is an index (see graphStart)
 	gerr   atomic.Value // last problem with the index, as text
 }
 
@@ -39,9 +42,44 @@ type Node struct {
 	Version   int
 	CreatedBy string
 	UpdatedAt string
+	Recalls   int     // how often it was placed in a context or found by a search
+	Helped    int     // times it was part of work that went well
+	Misled    int     // times it was found to have caused a mistake
 	Sim       float64 // raw vector similarity to the query (search only)
 	Score     float64 // match score 0-100 shown to the agent (search only); -1 when only keywords were available
 	FTS       bool    // keyword hit (search only)
+}
+
+// track is a memory's record in use. It moves the memory up or down in search: one that keeps helping rises a
+// little, one that misled sinks a lot, and among equals the more recently written one goes first.
+type track struct {
+	helped, misled int
+	updated        int64 // unix time of the last change
+}
+
+// bonus is added to the match score (0-100).
+func (t track) bonus() float64 {
+	return float64(min(max(t.helped-3*t.misled, -15), 5))
+}
+
+// fresh only orders results that score the same; it never lifts a memory over the recall bar.
+func (t track) fresh(now int64) float64 {
+	days := float64(now-t.updated) / 86400
+	switch {
+	case t.updated == 0 || days >= 180:
+		return 0
+	case days <= 30:
+		return 3
+	}
+	return 3 * (180 - days) / 150
+}
+
+func unixOf(ts string) int64 {
+	t, err := time.Parse(tsLayout, ts)
+	if err != nil {
+		return 0
+	}
+	return t.Unix()
 }
 
 func vecToBlob(v []float32) []byte {
@@ -76,12 +114,12 @@ func dot(a, b []float32) float64 {
 func (m *Memory) load(withVecs bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.dead, m.kind, m.vecs = map[int64]bool{}, map[int64]string{}, map[int64][]float32{}
+	m.dead, m.kind, m.vecs, m.trk = map[int64]bool{}, map[int64]string{}, map[int64][]float32{}, map[int64]track{}
 	col := "NULL"
 	if withVecs {
 		col = "embedding"
 	}
-	rows, err := m.app.db.Query(`SELECT id, ` + col + `, status, kind FROM nodes`)
+	rows, err := m.app.db.Query(`SELECT id, ` + col + `, status, kind, helped, misled, updated_at FROM nodes`)
 	if err != nil {
 		return
 	}
@@ -89,11 +127,13 @@ func (m *Memory) load(withVecs bool) {
 	for rows.Next() {
 		var id int64
 		var b []byte
-		var status, kind string
-		if rows.Scan(&id, &b, &status, &kind) != nil {
+		var status, kind, upd string
+		var t track
+		if rows.Scan(&id, &b, &status, &kind, &t.helped, &t.misled, &upd) != nil {
 			continue
 		}
-		m.kind[id] = kind
+		t.updated = unixOf(upd)
+		m.kind[id], m.trk[id] = kind, t
 		if len(b) > 0 {
 			m.vecs[id] = blobToVec(b)
 		}
@@ -105,7 +145,7 @@ func (m *Memory) load(withVecs bool) {
 
 // setVec records a node's new vector (already saved in SQLite) for search.
 func (m *Memory) setVec(id int64, vec []float32) {
-	if vec != nil && !m.gready.Load() {
+	if vec != nil && (!m.gready.Load() || m.inRAM.Load()) {
 		m.mu.Lock()
 		m.vecs[id] = vec
 		m.mu.Unlock()
@@ -130,7 +170,7 @@ func (m *Memory) vecOf(id int64) []float32 {
 // eachVec calls fn for every stored vector: from RAM, or straight from SQLite when the vectors are not
 // held in RAM (only needed if the graph index fails in the middle of a search).
 func (m *Memory) eachVec(fn func(id int64, v []float32)) {
-	if !m.graphOn() {
+	if !m.indexSearch() {
 		m.mu.RLock()
 		defer m.mu.RUnlock()
 		for id, v := range m.vecs {
@@ -158,8 +198,8 @@ func nodeText(kind, title, body string) string { return kind + ": " + title + "\
 
 func (m *Memory) Get(id int64) (*Node, error) {
 	n := &Node{}
-	err := m.app.db.QueryRow(`SELECT id,kind,title,body,status,meta,review,version,created_by,updated_at FROM nodes WHERE id=?`, id).
-		Scan(&n.ID, &n.Kind, &n.Title, &n.Body, &n.Status, &n.Meta, &n.Review, &n.Version, &n.CreatedBy, &n.UpdatedAt)
+	err := m.app.db.QueryRow(`SELECT id,kind,title,body,status,meta,review,version,created_by,updated_at,recalls,helped,misled FROM nodes WHERE id=?`, id).
+		Scan(&n.ID, &n.Kind, &n.Title, &n.Body, &n.Status, &n.Meta, &n.Review, &n.Version, &n.CreatedBy, &n.UpdatedAt, &n.Recalls, &n.Helped, &n.Misled)
 	if err != nil {
 		return nil, fmt.Errorf("node #%d not found", id)
 	}
@@ -168,7 +208,7 @@ func (m *Memory) Get(id int64) (*Node, error) {
 
 // Add creates a node unless an equivalent one exists; then it returns the existing id.
 func (m *Memory) Add(ctx context.Context, kind, title, body, meta string, srcMsg int64, by string) (id int64, existed bool, err error) {
-	kind = strings.ToLower(strings.TrimSpace(kind))
+	kind = normKind(kind)
 	title = strings.TrimSpace(title)
 	if kind == "" {
 		kind = "fact"
@@ -198,7 +238,7 @@ func (m *Memory) Add(ctx context.Context, kind, title, body, meta string, srcMsg
 	}
 	id, _ = res.LastInsertId()
 	m.mu.Lock()
-	m.kind[id] = kind
+	m.kind[id], m.trk[id] = kind, track{updated: time.Now().Unix()}
 	m.mu.Unlock()
 	m.setVec(id, vec) // vec is nil when the embedding failed; backfill makes it later
 	m.app.hub.publish(Event{"type": "node", "action": "created", "id": id, "kind": kind, "title": title, "by": by})
@@ -232,7 +272,7 @@ func (m *Memory) Update(ctx context.Context, id int64, e NodeEdit, reason, by st
 		return old
 	}
 	nt, nb, ns, nm := pick(e.Title, n.Title), pick(e.Body, n.Body), pick(e.Status, n.Status), pick(e.Meta, n.Meta)
-	nk := pick(strings.ToLower(strings.TrimSpace(e.Kind)), n.Kind)
+	nk := pick(normKind(e.Kind), n.Kind)
 	if n.Kind == "working_state" {
 		nk = n.Kind
 	}
@@ -248,6 +288,9 @@ func (m *Memory) Update(ctx context.Context, id int64, e NodeEdit, reason, by st
 	}
 	m.mu.Lock()
 	m.kind[id] = nk
+	t := m.trk[id]
+	t.updated = time.Now().Unix()
+	m.trk[id] = t
 	if ns == "active" {
 		delete(m.dead, id)
 	} else {
@@ -318,7 +361,7 @@ type scored struct {
 
 // topVec returns the n nodes whose vectors are closest to vec, best first.
 func (m *Memory) topVec(vec []float32, n int, exclude int64, withDead bool) []scored {
-	if m.graphOn() {
+	if m.indexSearch() {
 		if got, err := m.g.Nearest(vec, n+1, GraphFilter{Dead: withDead}); err == nil {
 			out := got[:0]
 			for _, s := range got {
@@ -418,9 +461,9 @@ func (m *Memory) Search(ctx context.Context, f Find) ([]Node, error) {
 		}
 	}
 	type hit struct {
-		id         int64
-		sim, score float64
-		fts        bool
+		id               int64
+		sim, score, rank float64
+		fts              bool
 	}
 	var hits []hit
 	if f.Vec != nil {
@@ -434,13 +477,13 @@ func (m *Memory) Search(ctx context.Context, f Find) ([]Node, error) {
 			if h.fts {
 				h.score = min(h.score+10, 100) // the words themselves appear in the memory
 			}
-			if h.score >= f.Min {
+			if h.score+5 >= f.Min { // 5 is the most a good track record can add
 				hits = append(hits, h)
 			}
 		}
 		var near []scored
 		var err error = fmt.Errorf("no index")
-		if m.graphOn() {
+		if m.indexSearch() {
 			// the index gives the closest nodes; keyword hits outside them are scored from their own vectors,
 			// so the result is the same as scoring every node
 			if near, err = m.g.Nearest(f.Vec, max(f.K*4, 40), GraphFilter{Kind: f.Kind, NotKind: f.NotKind, Dead: f.Dead}); err != nil {
@@ -473,7 +516,19 @@ func (m *Memory) Search(ctx context.Context, f Find) ([]Node, error) {
 				}
 			})
 		}
-		sort.Slice(hits, func(i, j int) bool { return hits[i].score > hits[j].score })
+		// what a memory has shown in use moves it up or down; among equals the fresher one goes first
+		kept, nowU := hits[:0], time.Now().Unix()
+		m.mu.RLock()
+		for _, h := range hits {
+			t := m.trk[h.id]
+			if h.score = min(max(h.score+t.bonus(), 0), 100); h.score >= f.Min {
+				h.rank = h.score + t.fresh(nowU)
+				kept = append(kept, h)
+			}
+		}
+		m.mu.RUnlock()
+		hits = kept
+		sort.SliceStable(hits, func(i, j int) bool { return hits[i].rank > hits[j].rank })
 	} else {
 		m.mu.RLock()
 		for _, id := range fts {
@@ -554,6 +609,12 @@ func (m *Memory) Format(n Node, edges int, bodyMax int) string {
 	if n.Meta != "" && n.Meta != "{}" {
 		s += "\n    meta: " + clip(n.Meta, 200)
 	}
+	if n.Helped+n.Misled > 0 {
+		s += fmt.Sprintf("\n    track record: helped %d times, misled %d times", n.Helped, n.Misled)
+		if n.Misled >= 3 && n.Misled > n.Helped {
+			s += " (OFTEN MISLEADING: check it before relying on it)"
+		}
+	}
 	if len(n.UpdatedAt) >= 10 {
 		s += "\n    (v" + fmt.Sprint(n.Version) + ", updated " + n.UpdatedAt[:10] + ")"
 	}
@@ -617,4 +678,54 @@ func (m *Memory) Traverse(start []int64, depth int, rel string) string {
 		return "no nodes found"
 	}
 	return sb.String()
+}
+
+// normKind writes a kind the one way it is stored: lower case, words joined by "_", at most 40 characters.
+// Kinds are not a fixed list: the agent may use a new one, which mind-wire then approves or folds into another.
+func normKind(k string) string {
+	k = strings.Join(strings.FieldsFunc(strings.ToLower(k), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}), "_")
+	if r := []rune(k); len(r) > 40 {
+		k = string(r[:40])
+	}
+	return k
+}
+
+// Recalled notes that these memories were put in front of the agent (in a starting context or by a search).
+func (m *Memory) Recalled(ids []int64) {
+	if len(ids) == 0 {
+		return
+	}
+	in := make([]string, len(ids))
+	for i, id := range ids {
+		in[i] = fmt.Sprint(id)
+	}
+	m.app.db.Exec(`UPDATE nodes SET recalls=recalls+1, last_recalled=? WHERE id IN (`+strings.Join(in, ",")+`)`, now())
+}
+
+// Rate records that a memory helped, or misled, by the given weight. This is its track record: it does not
+// change the memory's text or version, only how it ranks in search and what mind-wire is told about it.
+func (m *Memory) Rate(id int64, helped bool, weight int) error {
+	col := "misled"
+	if helped {
+		col = "helped"
+	}
+	res, err := m.app.db.Exec(`UPDATE nodes SET `+col+`=`+col+`+? WHERE id=?`, weight, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("node #%d not found", id)
+	}
+	m.mu.Lock()
+	t := m.trk[id]
+	if helped {
+		t.helped += weight
+	} else {
+		t.misled += weight
+	}
+	m.trk[id] = t
+	m.mu.Unlock()
+	return nil
 }

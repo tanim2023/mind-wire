@@ -8,9 +8,12 @@
 </head>
 <body x-data="app()" @keydown.window="onKey($event)">
 
+<div class="aura" aria-hidden="true"></div>
+<div class="beam" :class="busy ? 'on' : mw.active ? 'mw' : ''"></div>
 <header class="top">
-  <div class="brand"><span class="logo"></span>Mind-wire</div>
-  <nav class="nav">
+  <div class="brand" :title="busy ? 'The agent is working' : mw.active ? 'Mind-wire is re-thinking' : 'Idle'"><span class="core" :class="busy ? 'work' : mw.active ? 'mw' : ''"></span><span>Mind-wire</span></div>
+  <nav class="nav" x-ref="nav">
+    <span class="navglow" x-ref="navglow"></span>
     <template x-for="t in ['Chat','Tasks','Memory','Activity','Raw','Settings']">
       <button :class="tab===t && 'on'" @click="go(t)" x-text="t"></button>
     </template>
@@ -38,23 +41,31 @@
           <select class="mini" x-model="setup.agent.effort" @change="setRole()" x-show="effortsOf(setup.agent.model).length" title="Thinking level">
             <option value="">thinking: default</option>
             <template x-for="e in effortsOf(setup.agent.model)" :key="e"><option :value="e" x-text="'thinking: ' + e" :selected="e===setup.agent.effort"></option></template></select>
+          <template x-if="credit(setup.agent.model)"><span class="credit" :class="creditClass(credit(setup.agent.model))" :title="credit(setup.agent.model).detail" x-text="credit(setup.agent.model).text" @click="loadCredits(true)"></span></template>
         </span>
       </template>
+      <button class="btn ghost sm" :class="autoRead && 'on'" x-show="canSpeak()" x-cloak @click="toggleAutoRead()" :title="autoRead ? 'New answers are read aloud. Click to turn off' : 'Read each new answer aloud'"><svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg><span x-text="autoRead ? 'Reading' : 'Read aloud'"></span></button>
       <button class="btn ghost sm" :class="showSide && 'on'" @click="toggleSide()" title="Show the memories used and written for an answer"><svg viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.3 8.2l2.6 7.6M16.6 8.1l-3.4 7.7M8.5 6.8l7-.6"/></svg>Memory</button>
     </div>
     <div class="feed" x-ref="feed" @scroll.passive="feedScroll($event)">
       <button class="older" x-show="hist.more && chat.length" @click="loadOlder()" :disabled="hist.busy" x-text="hist.busy ? 'Loading…' : 'Show earlier messages'"></button>
       <div class="empty" x-show="!chat.length">
-        <span class="logo big"></span>
-        <b x-text="fresh ? 'New conversation' : 'Start talking'"></b>
-        <span x-show="fresh">The agent will not see the earlier messages. Everything it stored in memory is still there, and old chats can still be searched.</span>
-        <span x-show="!fresh">Every message begins with a fresh context built from memory and the last exchange. Use “New conversation” to leave the last exchange out too.</span>
+        <span class="core big"></span>
+        <b x-text="fresh ? 'New conversation' : greeting()"></b>
+        <span x-show="fresh">The agent starts without the earlier messages. Everything in its memory is still there.</span>
+        <span x-show="!fresh">Every message starts from memory and the last exchange.</span>
+        <div class="ideas">
+          <template x-for="s in ideas" :key="s.t">
+            <button class="idea" @click="useIdea(s)"><b x-text="s.t"></b><span x-text="s.d"></span></button>
+          </template>
+        </div>
       </div>
       <template x-for="m in chat" :key="m.key">
         <div class="msg" :class="m.role">
           <template x-if="m.role==='user'">
             <div>
               <div class="bubble" x-show="m.content" x-text="m.content"></div>
+              <div class="midnote" x-show="m.mid" x-text="'sent while the agent was working' + (m.channel && m.channel !== 'web' ? ' · ' + m.channel : '')"></div>
               <div class="files" x-show="m.files.length">
                 <template x-for="f in m.files" :key="f.id">
                   <div class="file">
@@ -71,17 +82,23 @@
           </template>
           <template x-if="m.role==='assistant'">
             <div>
-              <div class="bubble">
+              <div class="bubble" :class="m.pending && 'live'">
+                <div class="rl-bar" x-show="m.pending && m.of"><i :style="'width:' + Math.min(100, 100 * (m.turn || 0) / (m.of || 1)) + '%'"></i></div>
+                <div class="runline" x-show="m.pending">
+                  <span class="core sm work"></span>
+                  <span class="rl-text" x-text="stage(m)"></span>
+                  <span class="rl-meta" x-text="(m.turn ? 'turn ' + m.turn + (m.of ? '/' + m.of : '') + ' · ' : '') + elapsed(m)"></span>
+                </div>
                 <div class="steps" x-show="m.steps.length">
-                  <template x-for="(s,i) in m.steps" :key="i">
-                    <span class="chip" :class="s.state" :title="s.args">
+                  <button class="chip more" x-show="stepsNote(m)" @click="m.open = !m.open" x-text="stepsNote(m)"></button>
+                  <template x-for="s in stepsShown(m)" :key="s.k">
+                    <span class="chip" :class="s.state" :title="s.name + ' ' + s.args">
                       <span class="st" x-text="s.state==='ok' ? '✓' : s.state==='bad' ? '✗' : ''"></span>
-                      <span x-text="s.name + (s.ms ? ' · ' + dur(s.ms) : '')"></span>
+                      <span x-text="(s.label || s.name) + (s.ms ? ' · ' + dur(s.ms) : '')"></span>
                     </span>
                   </template>
                 </div>
                 <div class="think" x-show="m.pending && m.thinking && !m.content"><span x-text="m.thinking.slice(-500)"></span></div>
-                <div class="muted" x-show="m.pending && !m.content && !m.thinking" x-text="m.ctx.length ? 'Thinking…' : (m.status || 'Building a fresh context from memory…')"></div>
                 <div class="md" :class="m.pending && m.content && 'caret'" x-html="md(m.content)"></div>
                 <div class="files" x-show="m.files.length">
                 <template x-for="f in m.files" :key="f.id">
@@ -96,10 +113,14 @@
               </div>
                 <div class="receipt" x-show="m.ctx.length || m.stats">
                   <span x-show="m.ctx.length">Recalled:</span>
-                  <template x-for="n in m.ctx" :key="n.id">
+                  <template x-for="n in m.ctx.slice(0, 6)" :key="n.id">
                     <span class="chip click" @click="openNode(n.id)" x-text="'#' + n.id + ' ' + n.title.slice(0,28)"></span>
                   </template>
+                  <span x-show="m.ctx.length > 6" x-text="'+' + (m.ctx.length - 6)"></span>
                   <span x-show="m.stats" x-text="m.stats"></span>
+                  <span style="flex:1"></span>
+                  <button class="lnk" :class="say.key===m.key && 'on'" x-show="canSpeak() && !m.pending && m.content" @click="readAloud(m)" :title="say.key===m.key ? 'Stop' : 'Read this answer aloud'" x-text="say.key===m.key ? (say.loading ? 'making audio…' : '■ stop') : '▶ listen'"></button>
+                  <button class="lnk" x-show="!m.pending && m.content" @click="copy(m.content, $el)">copy</button>
                   <a href="#" @click.prevent="showMemory(m.run_id)">memory</a>
                   <a href="#" x-show="!m.pending" @click.prevent="openRun(m.run_id)">details</a>
                   <a href="#" x-show="!m.pending" @click.prevent="openRaw(m.run_id)">raw</a>
@@ -111,6 +132,7 @@
         </div>
       </template>
     </div>
+    <button class="jump" x-show="away && chat.length" x-cloak @click="away = false; scroll(true)"><svg viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg>Latest</button>
     <div class="attach" x-show="pending.length || uploading">
       <template x-for="(f,i) in pending" :key="f.id">
         <span class="chip">
@@ -121,21 +143,21 @@
       </template>
       <span class="muted small" x-show="uploading">Uploading…</span>
     </div>
-    <div class="composer"><div class="box">
+    <div class="composer"><div class="box" :class="busy && 'busy'">
       <input type="file" multiple x-ref="picker" style="display:none" @change="upload($event.target.files); $event.target.value=''">
-      <textarea rows="1" x-model="draft" x-ref="draft" placeholder="Message the agent…" @input="grow($event.target)"
+      <textarea rows="1" x-model="draft" x-ref="draft" :placeholder="busy > 0 ? 'Tell the agent something while it works…' : 'Message the agent…'" @input="grow($event.target)"
         @keydown.enter="if(!$event.shiftKey){$event.preventDefault();send()}" @paste="onPaste($event)"></textarea>
       <div class="bar">
         <button class="tool" @click="$refs.picker.click()" title="Attach images, audio, video or documents"><svg viewBox="0 0 24 24"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.8 1.8 0 0 1-2.6-2.6l8.2-8.2"/></svg></button>
         <button class="tool" :class="recording && 'rec'" @click="toggleRecord()" :title="recording ? 'Stop recording' : 'Record a voice message'"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
         <span class="hint" x-text="hint()"></span>
         <button class="send stop" x-show="busy>0" @click="stop()" title="Stop"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>
-        <button class="send" x-show="!busy || busy<0" @click="send()" :disabled="!!busy || uploading || recording || (!draft.trim() && !pending.length)" title="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+        <button class="send" @click="send()" :disabled="busy<0 || uploading || recording || (!draft.trim() && !pending.length)" title="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
       </div>
     </div></div>
   </div>
 
-  <aside class="side" x-show="showSide" x-cloak>
+  <aside class="side" x-show="showSide" x-cloak><div class="sidecard">
     <div class="row"><h2 style="flex:1" x-text="side.run ? 'Memory for answer #' + side.run : 'Memory for this answer'"></h2>
       <button class="tool" @click="toggleSide()" title="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
     <p class="sub">Only the memories this answer used or wrote, not the whole graph.</p>
@@ -150,7 +172,7 @@
       <canvas x-ref="mcanvas"></canvas>
       <div class="graphempty" x-show="!side.nodes.length" x-text="side.run ? 'No memory was used or written for this answer.' : 'Send a message to see which memories it uses.'"></div>
     </div>
-  </aside>
+  </div></aside>
 </section>
 
 <!-- ================= TASKS ================= -->
@@ -201,9 +223,10 @@
   </div>
   <div class="card" x-show="memView==='list'">
     <div class="row" style="margin-bottom:10px">
-      <input style="flex:1" placeholder="Search memory by meaning or keywords…" x-model="memQ" @keydown.enter="loadMem()">
-      <button class="btn ghost" @click="loadMem()">Search</button>
+      <input style="flex:1" placeholder="Search memory by meaning or keywords…" x-model="memQ" @keydown.enter="loadMem(1)" @search="loadMem(1)" type="search">
+      <button class="btn ghost" @click="loadMem(1)">Search</button>
     </div>
+    <div class="pager top" x-show="mem.length"><span class="info" x-text="(memPg.q ? 'Matches for \u201c' + memPg.q + '\u201d: ' : 'Memories ') + pageInfo(memPg, mem.length)"></span></div>
     <table>
       <template x-for="n in mem" :key="n.id"><tr class="click" @click="openNode(n.id)">
         <td class="n muted" x-text="'#'+n.id"></td>
@@ -215,7 +238,15 @@
         <td class="small muted" style="white-space:nowrap" x-text="when(n.updated_at)"></td>
       </tr></template>
     </table>
-    <p class="muted" x-show="!mem.length">No memories found.</p>
+    <p class="muted" x-show="!mem.length && !memPg.busy">No memories found.</p>
+    <div class="pager" x-show="memPg.page > 1 || memPg.more" :class="memPg.busy && 'busy'">
+      <span class="info" x-text="pageInfo(memPg, mem.length)"></span>
+      <button class="btn ghost sm" :disabled="memPg.page <= 1 || memPg.busy" @click="turn('mem', 1, $el)" title="First page">«</button>
+      <button class="btn ghost sm" :disabled="memPg.page <= 1 || memPg.busy" @click="turn('mem', memPg.page - 1, $el)">‹ Previous</button>
+      <span class="pg" x-text="'Page ' + memPg.page + (pages(memPg) ? ' of ' + pages(memPg) : '')"></span>
+      <button class="btn ghost sm" :disabled="!memPg.more || memPg.busy" @click="turn('mem', memPg.page + 1, $el)">Next ›</button>
+      <button class="btn ghost sm" x-show="pages(memPg)" :disabled="!memPg.more || memPg.busy" @click="turn('mem', pages(memPg), $el)" title="Last page">»</button>
+    </div>
   </div>
   <div class="card" x-show="memView==='graph'">
     <div class="row" style="margin-bottom:8px">
@@ -326,11 +357,12 @@
   <div class="card" x-show="!run">
     <div class="row" style="margin-bottom:10px">
       <h2 style="margin:0;flex:1">Every prompt and mind-wire wake-up</h2>
-      <select x-model="runFilter" @change="loadRuns()">
+      <span class="small muted" x-show="runs.length" x-text="pageInfo(runPg, runs.length)"></span>
+      <select x-model="runFilter" @change="loadRuns(1)">
         <option value="">All</option><option value="agent">Prompts only</option><option value="mindwire">Mind-wire</option>
         <option value="web">Web</option><option value="telegram">Telegram</option><option value="schedule">Scheduled</option><option value="api">API</option>
       </select>
-      <button class="btn ghost sm" @click="loadRuns()">Refresh</button>
+      <button class="btn ghost sm" @click="loadRuns(1)">Refresh</button>
     </div>
     <div class="overflow"><table>
       <tr><th>#</th><th>When</th><th>Channel</th><th>Prompt</th><th class="n">Time</th><th class="n">Model calls</th><th class="n">Context</th><th class="n">Tokens in</th><th class="n">From cache</th><th class="n">Tokens out</th><th class="n">Cost</th><th class="n">Tools</th><th class="n">Failed</th><th class="n">Recalled / written</th><th></th></tr>
@@ -342,6 +374,15 @@
         <td><span class="tag" :class="{ok:r.status==='done', bad:r.status==='error'||r.status==='interrupted', warn:r.status==='running'||r.status==='stopped'}" x-text="r.status"></span></td>
       </tr></template>
     </table></div>
+    <p class="muted" x-show="!runs.length && !runPg.busy">No runs yet.</p>
+    <div class="pager" x-show="runPg.page > 1 || runPg.more" :class="runPg.busy && 'busy'">
+      <span class="info" x-text="pageInfo(runPg, runs.length)"></span>
+      <button class="btn ghost sm" :disabled="runPg.page <= 1 || runPg.busy" @click="turn('runs', 1, $el)" title="First page">«</button>
+      <button class="btn ghost sm" :disabled="runPg.page <= 1 || runPg.busy" @click="turn('runs', runPg.page - 1, $el)">‹ Previous</button>
+      <span class="pg" x-text="'Page ' + runPg.page + ' of ' + pages(runPg)"></span>
+      <button class="btn ghost sm" :disabled="!runPg.more || runPg.busy" @click="turn('runs', runPg.page + 1, $el)">Next ›</button>
+      <button class="btn ghost sm" :disabled="!runPg.more || runPg.busy" @click="turn('runs', pages(runPg), $el)" title="Last page">»</button>
+    </div>
   </div>
   <template x-if="run">
   <div class="card">
@@ -464,86 +505,151 @@
     </div>
     <template x-if="setup"><div>
     <div class="card">
-      <h2>Models in use</h2>
-      <p class="sub">Which model does which job. The lists come from the providers below; changes apply to the next message.</p>
-      <div class="form">
-        <label>Agent
+      <div class="row"><span class="stepn">1</span><h2 style="margin:0;flex:1">Connect an API</h2><button class="btn sm" @click="addProvider()">Add an API</button></div>
+      <p class="sub">Any OpenAI-compatible address works. Connect, then tick the models you want from it.</p>
+      <template x-for="(p,pi) in setup.providers" :key="p.id">
+        <div class="prov" :class="p.open && 'open'">
+          <div class="provhead" @click="p.open = !p.open; if (p.open && !p.found && p.base_url && (p.key_set || !p.needsKey)) loadModels(p)">
+            <span class="pdot" :class="p.ok === true ? 'ok' : p.ok === false ? 'bad' : ''"></span>
+            <b x-text="p.name || 'New API'"></b>
+            <span class="muted small" x-text="provLine(p)"></span>
+            <span style="flex:1"></span>
+            <template x-if="credits[p.id]"><span class="credit" :class="creditClass(credits[p.id])" :title="credits[p.id].detail" x-text="credits[p.id].text"></span></template>
+            <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+          </div>
+          <div class="provbody" x-show="p.open">
+            <div class="quick" x-show="!p.key_set && !p.models.length">
+              <span class="small muted">Fill in for</span>
+              <template x-for="s in presets" :key="s.name"><button class="chip check" :class="p.base_url === s.url && 'on'" @click="quickFill(p, s)" x-text="s.name"></button></template>
+            </div>
+            <div class="form">
+              <label>Name<input x-model="p.name" placeholder="e.g. Ollama at home"></label>
+              <label>Address (base URL)<input x-model="p.base_url" placeholder="http://localhost:11434/v1" @keydown.enter="loadModels(p)"></label>
+              <label>API key<input type="password" x-model="p.api_key" autocomplete="off" @keydown.enter="loadModels(p)" :placeholder="p.key_set ? 'A key is saved. Leave blank to keep it' : p.needsKey ? 'Paste the key, then press Enter' : 'Leave empty for a local server'"></label>
+            </div>
+            <div class="row" style="margin-top:10px">
+              <button class="btn sm" @click="loadModels(p)" :disabled="p.loading || !p.base_url" x-text="p.loading ? 'Connecting…' : p.found ? 'Refresh the list' : 'Connect'"></button>
+              <label class="small" x-show="p.key_set"><input type="checkbox" x-model="p.api_key_clear"> Remove the saved key</label>
+              <span class="small" :class="p.ok === true ? 'oktext' : p.ok === false ? 'badtext' : 'muted'" x-text="p.msg"></span>
+              <span style="flex:1"></span>
+              <button class="btn ghost sm" @click="removeProvider(pi)">Remove this API</button>
+            </div>
+
+            <div class="row" style="margin-top:14px">
+              <h3 style="margin:0;flex:1" x-text="'Models · ' + p.models.length + ' ticked' + (p.found ? ' of ' + p.found.length : '')"></h3>
+              <input class="gfind" x-model="p.q" placeholder="Filter…" x-show="(p.found || []).length + p.models.length > 8">
+            </div>
+            <div class="mlist">
+              <template x-for="(m,mi) in p.models" :key="'u' + mi">
+                <div class="mrow on" x-show="!p.q || m.id.toLowerCase().includes(p.q.toLowerCase())">
+                  <div class="mline">
+                    <input type="checkbox" checked @click.prevent="removeModel(p, mi)" title="Untick to stop using this model">
+                    <span class="mname" x-text="m.id"></span>
+                    <select class="mini" x-model="m.type" :disabled="modelUse(p, m).length > 0" :title="modelUse(p, m).length ? 'In use: give that job another model before changing the kind' : 'What this model is for'">
+                      <template x-for="k in kindList" :key="k[0]"><option :value="k[0]" x-text="k[1]" :selected="k[0]===m.type"></option></template></select>
+                    <span class="small muted mnote" x-text="modelNote(m)"></span>
+                    <span style="flex:1"></span>
+                    <template x-for="u in modelUse(p, m)" :key="u"><span class="tag ok" x-text="u"></span></template>
+                    <button class="btn ghost sm" :class="m.open && 'on'" @click="m.open = !m.open" x-show="m.type !== 'image' && m.type !== 'stt'" x-text="m.open ? 'Done' : 'Edit'"></button>
+                  </div>
+                  <div class="mopts" x-show="m.open">
+                    <div x-show="m.type==='chat'">
+                      <div class="checks"><span class="small muted">Reads</span><span class="chip">text</span>
+                        <template x-for="k in [['image','images'],['audio','audio'],['video','video'],['pdf','PDF']]" :key="k[0]">
+                          <label class="chip check" :class="m.inputs.includes(k[0]) && 'on'"><input type="checkbox" :checked="m.inputs.includes(k[0])" @change="toggle(m.inputs, k[0])"><span x-text="k[1]"></span></label></template></div>
+                      <div class="checks"><span class="small muted">Thinking levels</span>
+                        <template x-for="e in ['none','minimal','low','medium','high']" :key="e">
+                          <label class="chip check" :class="m.efforts.includes(e) && 'on'"><input type="checkbox" :checked="m.efforts.includes(e)" @change="toggle(m.efforts, e); fixEfforts()"><span x-text="e"></span></label></template></div>
+                      <div class="checks"><span class="small muted">Price per million</span>
+                        <label class="small muted">input $ <input type="number" min="0" step="0.01" x-model.number="m.price_in" style="width:86px" title="0 = free or unknown"></label>
+                        <label class="small muted">cached input $ <input type="number" min="0" step="0.01" x-model.number="m.price_cache" style="width:86px" title="Price of input tokens the provider reads from its cache. 0 = same as the input price"></label>
+                        <label class="small muted">output $ <input type="number" min="0" step="0.01" x-model.number="m.price_out" style="width:86px" title="0 = free or unknown"></label></div>
+                    </div>
+                    <div x-show="m.type==='embedding'" class="row">
+                      <label class="small muted">Dimensions <input type="number" min="0" x-model.number="m.dims" style="width:90px" title="0 uses the model's own size"></label>
+                      <label class="small muted" style="flex:1">Text put before search queries <input x-model="m.prefix" style="width:100%" placeholder="empty for most models"></label>
+                    </div>
+                    <div x-show="m.type==='tts'" class="row">
+                      <label class="small muted">Voice <input x-model="m.voice" style="width:180px" :list="'voices-' + p.id + '-' + m.id" :placeholder="(m.voices && m.voices[0]) || 'the usual one'" title="A voice name this model knows. Empty uses its usual voice"></label>
+                      <datalist :id="'voices-' + p.id + '-' + m.id"><template x-for="v in (m.voices || [])" :key="v"><option :value="v"></option></template></datalist>
+                      <span class="small muted" x-show="m.voices && m.voices.length" x-text="m.voices.length + ' known voices: click the field to choose'"></span>
+                    </div>
+                  </div>
+                </div>
+              </template>
+              <template x-for="o in offered(p)" :key="o.id">
+                <label class="mrow off"><div class="mline">
+                  <input type="checkbox" @click.prevent="addModel(p, o)">
+                  <span class="mname" x-text="o.id"></span>
+                  <span class="tag" x-text="kinds[o.type]"></span>
+                  <span class="small muted mnote" x-text="o.known ? modelNote(o) : ''"></span>
+                </div></label>
+              </template>
+              <p class="small muted" style="margin:8px 4px" x-show="!p.models.length && !p.found">Press Connect to see the models this API offers.</p>
+              <p class="small muted" style="margin:8px 4px" x-show="p.found && offeredMore(p)" x-text="'… and ' + offeredMore(p) + ' more. Use the filter to find them.'"></p>
+            </div>
+            <div class="row" style="margin-top:10px">
+              <input class="gfind" x-model="p.manual" placeholder="Not in the list? Type a model name" @keydown.enter="addManual(p)">
+              <button class="btn ghost sm" @click="addManual(p)" :disabled="!(p.manual || '').trim()">Add</button>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+
+    <div class="card">
+      <div class="row"><span class="stepn">2</span><h2 style="margin:0;flex:1">Give each job a model</h2></div>
+      <p class="sub">Each list shows the ticked models of the right kind, from all your APIs. Changes apply to the next message.</p>
+      <div class="jobs">
+        <div class="job">
+          <div class="jt"><b>Agent</b><span>Answers you and does the work</span></div>
           <select x-model="setup.agent.model" @change="fixEfforts()"><option value="">Choose…</option>
-            <template x-for="m in modelsOf('chat')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.agent.model"></option></template></select></label>
-        <label>Agent thinking level
-          <select x-model="setup.agent.effort" :disabled="!effortsOf(setup.agent.model).length"><option value="">Model default</option>
-            <template x-for="e in effortsOf(setup.agent.model)" :key="e"><option :value="e" x-text="e" :selected="e===setup.agent.effort"></option></template></select></label>
-        <label>Mind-wire
+            <template x-for="m in modelsOf('chat')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.agent.model"></option></template></select>
+          <select class="eff" x-model="setup.agent.effort" :disabled="!effortsOf(setup.agent.model).length" title="Thinking level"><option value="">thinking: default</option>
+            <template x-for="e in effortsOf(setup.agent.model)" :key="e"><option :value="e" x-text="'thinking: ' + e" :selected="e===setup.agent.effort"></option></template></select>
+          <span class="jc"><template x-if="credit(setup.agent.model)"><span class="credit" :class="creditClass(credit(setup.agent.model))" :title="credit(setup.agent.model).detail" x-text="credit(setup.agent.model).text"></span></template></span>
+        </div>
+        <div class="job">
+          <div class="jt"><b>Mind-wire</b><span>Reviews and improves memory in the background</span></div>
           <select x-model="setup.mindwire.model" @change="fixEfforts()"><option value="">Same as the agent</option>
-            <template x-for="m in modelsOf('chat')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.mindwire.model"></option></template></select></label>
-        <label>Mind-wire thinking level
-          <select x-model="setup.mindwire.effort" :disabled="!effortsOf(setup.mindwire.model).length"><option value="">Model default</option>
-            <template x-for="e in effortsOf(setup.mindwire.model)" :key="e"><option :value="e" x-text="e" :selected="e===setup.mindwire.effort"></option></template></select></label>
-        <label>Embeddings, for memory search
+            <template x-for="m in modelsOf('chat')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.mindwire.model"></option></template></select>
+          <select class="eff" x-model="setup.mindwire.effort" :disabled="!effortsOf(setup.mindwire.model).length" title="Thinking level"><option value="">thinking: default</option>
+            <template x-for="e in effortsOf(setup.mindwire.model)" :key="e"><option :value="e" x-text="'thinking: ' + e" :selected="e===setup.mindwire.effort"></option></template></select>
+          <span class="jc"><template x-if="credit(setup.mindwire.model || setup.agent.model)"><span class="credit" :class="creditClass(credit(setup.mindwire.model || setup.agent.model))" :title="credit(setup.mindwire.model || setup.agent.model).detail" x-text="credit(setup.mindwire.model || setup.agent.model).text"></span></template></span>
+        </div>
+        <div class="job">
+          <div class="jt"><b>Memory search</b><span>Needs an embeddings model</span></div>
           <select x-model="setup.embedding"><option value="">Choose…</option>
-            <template x-for="m in modelsOf('embedding')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.embedding"></option></template></select></label>
-        <label>Image generation
-          <select x-model="setup.image"><option value="">None</option>
-            <template x-for="m in modelsOf('image')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.image"></option></template></select></label>
+            <template x-for="m in modelsOf('embedding')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.embedding"></option></template></select>
+          <span class="small muted jn" x-show="!modelsOf('embedding').length">Tick an embeddings model in step 1 first.</span>
+        </div>
+        <div class="job">
+          <div class="jt"><b>Image generation</b><span>Lets the agent make pictures</span></div>
+          <select x-model="setup.image" :disabled="!modelsOf('image').length"><option value="">Off</option>
+            <template x-for="m in modelsOf('image')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.image"></option></template></select>
+          <span class="small muted jn" x-show="!modelsOf('image').length">No image model ticked yet.</span>
+        </div>
+        <div class="job">
+          <div class="jt"><b>Speech to text</b><span>Turns your voice messages into text</span></div>
+          <select x-model="setup.stt"><option value="">On this computer (Whisper)</option>
+            <template x-for="m in modelsOf('stt')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.stt"></option></template></select>
+          <span class="small muted jn" x-show="!modelsOf('stt').length">No speech-to-text model ticked yet.</span>
+        </div>
+        <div class="job">
+          <div class="jt"><b>Text to speech</b><span>Listen button, read aloud, voice replies on Telegram</span></div>
+          <select x-model="setup.tts" :disabled="!modelsOf('tts').length"><option value="">Off</option>
+            <template x-for="m in modelsOf('tts')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.tts"></option></template></select>
+          <span class="small muted jn" x-show="!modelsOf('tts').length">No text-to-speech model ticked yet.</span>
+        </div>
       </div>
       <p class="small note" x-show="setup.embedding !== savedEmbed">Saving a different embedding model re-embeds every memory. Until that finishes, search uses keywords for the memories not yet done.</p>
       <p class="small note" x-show="setup.reembed.running || setup.reembed.error"
         x-text="setup.reembed.error ? 'Re-embedding stopped at ' + setup.reembed.done + ' of ' + setup.reembed.total + ': ' + setup.reembed.error + ' — fix the settings and save again.' : 'Re-embedding ' + setup.reembed.done + ' of ' + setup.reembed.total + '…'"></p>
     </div>
-
-    <div class="card">
-      <div class="row"><h2 style="margin:0;flex:1">Providers</h2><button class="btn ghost sm" @click="addProvider()">Add provider</button></div>
-      <p class="sub">Any OpenAI-compatible server: Ollama, LM Studio, vLLM, OpenRouter, OpenAI and others. For each model say what it is for and what it can do.</p>
-      <template x-for="(p,pi) in setup.providers" :key="p.id">
-        <div class="prov">
-          <div class="form">
-            <label>Name<input x-model="p.name" placeholder="e.g. Ollama at home"></label>
-            <label>Base URL<input x-model="p.base_url" placeholder="http://localhost:11434/v1"></label>
-            <label>API key<input type="password" x-model="p.api_key" autocomplete="off" :placeholder="p.key_set ? 'A key is saved — leave blank to keep it' : 'None needed for a local server'"></label>
-          </div>
-          <div class="row" style="margin-top:8px">
-            <button class="btn ghost sm" @click="loadModels(p)" x-text="p.loading ? 'Connecting…' : 'Connect and list models'"></button>
-            <label class="small" x-show="p.key_set"><input type="checkbox" x-model="p.api_key_clear"> Remove the saved key</label>
-            <span class="small" :class="p.ok ? 'oktext' : 'badtext'" x-text="p.msg"></span>
-            <span style="flex:1"></span>
-            <button class="btn ghost sm" @click="removeProvider(pi)" :disabled="setup.providers.length < 2">Remove provider</button>
-          </div>
-          <div class="found" x-show="(p.found || []).length">
-            <span class="small muted">Offered by the server — click to add:</span>
-            <template x-for="id in (p.found || []).filter(id => !p.models.some(m => m.id === id))" :key="id">
-              <span class="chip click" @click="addModel(p, id)" x-text="'+ ' + id"></span></template>
-          </div>
-          <div class="overflow"><table class="models" x-show="p.models.length">
-            <tr><th>Model</th><th>Used for</th><th>What it can do</th><th></th></tr>
-            <template x-for="(m,mi) in p.models" :key="mi"><tr>
-              <td><input x-model="m.id" placeholder="model id" style="width:100%;min-width:190px"></td>
-              <td><select x-model="m.type"><option value="chat">Chat</option><option value="embedding">Embeddings</option><option value="image">Image generation</option></select></td>
-              <td>
-                <div x-show="m.type==='chat'">
-                  <div class="checks"><span class="small muted">Reads</span><span class="chip">text</span>
-                    <template x-for="k in [['image','images'],['audio','audio'],['video','video'],['pdf','PDF']]" :key="k[0]">
-                      <label class="chip check" :class="m.inputs.includes(k[0]) && 'on'"><input type="checkbox" :checked="m.inputs.includes(k[0])" @change="toggle(m.inputs, k[0])"><span x-text="k[1]"></span></label></template></div>
-                  <div class="checks"><span class="small muted">Thinking levels</span>
-                    <template x-for="e in ['none','minimal','low','medium','high']" :key="e">
-                      <label class="chip check" :class="m.efforts.includes(e) && 'on'"><input type="checkbox" :checked="m.efforts.includes(e)" @change="toggle(m.efforts, e); fixEfforts()"><span x-text="e"></span></label></template></div>
-                  <div class="checks"><span class="small muted">Cost per million</span>
-                    <label class="small muted">input tokens $ <input type="number" min="0" step="0.01" x-model.number="m.price_in" style="width:86px" title="0 = free or unknown"></label>
-                    <label class="small muted">cached input $ <input type="number" min="0" step="0.01" x-model.number="m.price_cache" style="width:86px" title="Price of input tokens the provider reads from its cache. 0 = same as the input price"></label>
-                    <label class="small muted">output tokens $ <input type="number" min="0" step="0.01" x-model.number="m.price_out" style="width:86px" title="0 = free or unknown"></label></div>
-                </div>
-                <div x-show="m.type==='embedding'" class="row">
-                  <label class="small muted">Dimensions <input type="number" min="0" x-model.number="m.dims" style="width:90px" title="0 uses the model's own size"></label>
-                  <label class="small muted" style="flex:1">Text put before search queries <input x-model="m.prefix" style="width:100%" placeholder="empty for most models"></label>
-                </div>
-                <span class="small muted" x-show="m.type==='image'">Makes a picture from a text prompt (the server's /images/generations).</span>
-              </td>
-              <td><button class="tool" @click="p.models.splice(mi,1)" title="Remove this model"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></td>
-            </tr></template>
-          </table></div>
-          <button class="btn ghost sm" style="margin-top:8px" @click="addModel(p, '')">Add a model by name</button>
-        </div>
-      </template>
-      <div class="row" style="margin-top:14px"><button class="btn" @click="saveSetup()" :disabled="saving" x-text="saving ? 'Testing and saving…' : 'Save models and providers'"></button><span class="muted small" x-text="savedSetup"></span></div>
+    <div class="savebar" x-show="setupDirty()" x-cloak>
+      <span>Unsaved changes to models</span>
+      <button class="btn ghost sm" @click="loadSetup()" :disabled="saving">Discard</button>
+      <button class="btn sm" @click="saveSetup()" :disabled="saving" x-text="saving ? 'Testing and saving…' : 'Save'"></button>
     </div>
     </div></template>
 
@@ -639,6 +745,7 @@
         <b x-text="mwv.live ? 'Mind-wire is re-thinking' : mwv.run ? 'Mind-wire finished' : 'Mind-wire'"></b>
         <span x-text="mwv.title || 'It wakes up after the agent stored new memories or finished some work.'"></span>
       </div>
+      <template x-if="setup && credit(setup.mindwire.model || setup.agent.model)"><span class="credit" :class="creditClass(credit(setup.mindwire.model || setup.agent.model))" :title="mwModel() + ' — ' + credit(setup.mindwire.model || setup.agent.model).detail" x-text="credit(setup.mindwire.model || setup.agent.model).text"></span></template>
       <label class="chip check" :class="mwAuto && 'on'" title="Open this window by itself whenever mind-wire starts working"><input type="checkbox" x-model="mwAuto" @change="mwSaveAuto()">Open automatically</label>
       <button class="btn ghost sm" x-show="mwv.run" @click="mwClose(); openRaw(mwv.run)">Raw</button>
       <button class="tool" @click="mwClose(true)" title="Close — mind-wire keeps working in the background"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
@@ -734,6 +841,7 @@
       <div class="small muted" x-show="node.node.meta" x-text="'Meta: ' + node.node.meta"></div>
       <div class="row" style="margin-top:8px"><button class="btn" @click="saveNode()" :disabled="!node.node.title.trim()">Save</button>
         <span class="small muted" x-show="node.node.id" x-text="'Written by ' + (node.node.created_by==='user' ? 'you' : node.node.created_by) + ' · updated ' + when(node.node.updated_at) + ' · mind-wire: ' + (node.node.review || '')"></span></div>
+      <p class="small muted" x-show="node.node.id" x-text="'In use: recalled ' + (node.node.recalls || 0) + ' times' + (node.node.last_recalled ? ', last ' + when(node.node.last_recalled) : '') + ' · helped ' + (node.node.helped || 0) + ' · misled ' + (node.node.misled || 0) + (node.node.kind_approved === false ? ' · kind &quot;' + node.node.kind + '&quot; is new: mind-wire has not approved it yet' : '')"></p>
       <p class="small muted" x-show="node.node.id">Saving keeps the old version below and asks mind-wire to re-think this memory.</p>
       <div x-show="node.edges.length"><h3>Connections</h3>
         <template x-for="e in node.edges"><div class="small" style="cursor:pointer;padding:2px 0" @click="openNode(e.other_id)">
@@ -753,5 +861,6 @@
 <script src="charts.js"></script>
 <script src="app.js"></script>
 <script defer src="alpine.min.js"></script>
+<div class="toasts"><template x-for="t in toasts" :key="t.k"><div class="toast" :class="t.kind" x-text="t.text" @click="toasts = toasts.filter(x => x.k !== t.k)"></div></template></div>
 </body>
 </html>

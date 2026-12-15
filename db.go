@@ -76,6 +76,11 @@ func openDB(path string) *sql.DB {
 	db.Exec(`ALTER TABLE runs ADD COLUMN raw_request TEXT DEFAULT ''`)
 	db.Exec(`ALTER TABLE runs ADD COLUMN cost REAL DEFAULT 0`)
 	db.Exec(`ALTER TABLE runs ADD COLUMN cached_tokens INTEGER DEFAULT 0`) // input tokens served from the provider's cache
+	// a memory's record in use: how often it was recalled, and how often it helped or misled
+	db.Exec(`ALTER TABLE nodes ADD COLUMN recalls INTEGER DEFAULT 0`)
+	db.Exec(`ALTER TABLE nodes ADD COLUMN last_recalled TEXT DEFAULT ''`)
+	db.Exec(`ALTER TABLE nodes ADD COLUMN helped INTEGER DEFAULT 0`)
+	db.Exec(`ALTER TABLE nodes ADD COLUMN misled INTEGER DEFAULT 0`)
 	return db
 }
 
