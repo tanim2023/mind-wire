@@ -223,6 +223,7 @@
       <span><i style="background:var(--m-recalled)"></i>in starting context</span>
       <span><i style="background:var(--m-skill)"></i>skill in context</span>
       <span><i style="background:var(--m-found)"></i>looked up</span>
+      <span><i class="ring" style="border-color:var(--m-found)"></i>in context, looked up again</span>
       <span><i style="background:var(--m-updated)"></i>updated</span>
       <span><i style="background:var(--m-added)"></i>newly added</span>
     </div>
@@ -406,7 +407,7 @@
         <table><tr><th>Kind</th><th class="n">Active</th><th class="n">Superseded</th></tr>
           <template x-for="m in stats.memory"><tr><td x-text="m.kind"></td><td class="n" x-text="m.active"></td><td class="n" x-text="m.superseded"></td></tr></template>
           <tr><td class="muted">Connections</td><td class="n" x-text="stats.edges"></td><td></td></tr></table></div>
-      <div class="card"><h2>Models, all time</h2><p class="sub">Cost uses the price each model had when the run was made. Set prices in Settings → Providers.</p>
+      <div class="card"><h2>Models, all time</h2><p class="sub">Cost uses the price each model had when the run was made. Set prices in <a href="#/settings/apis">Settings → APIs</a>.</p>
         <table><tr><th>Model</th><th class="n">Prompts</th><th class="n">Mind-wire</th><th class="n">Tokens in</th><th class="n">From cache</th><th class="n">Tokens out</th><th class="n">Cost</th></tr>
           <template x-for="m in (stats.models || [])"><tr><td x-text="m.model"></td><td class="n" x-text="m.prompts"></td><td class="n" x-text="m.mindwire_runs"></td><td class="n" x-text="num(m.tokens_in)"></td><td class="n" x-text="pct(m.cached, m.tokens_in)"></td><td class="n" x-text="num(m.tokens_out)"></td><td class="n" x-text="money(m.cost)"></td></tr></template></table>
         <h2 style="margin-top:16px">Tools, all time</h2>
@@ -569,10 +570,13 @@
 <!-- ================= SETTINGS ================= -->
 <section class="page settings" x-show="tab==='Settings'" x-cloak>
   <nav class="secnav" x-show="settings">
-    <template x-for="s in secs" :key="s[0]"><a :href="'#/settings'" :class="sec===s[0] && 'on'" @click.prevent="secGo(s[0])" x-text="s[1]"></a></template>
+    <template x-for="(s,i) in secs" :key="s[0]"><div class="secitem">
+      <span class="secgrp" x-show="s[2] && (i===0 || secs[i-1][2]!==s[2])" x-text="s[2]"></span>
+      <a :href="'#/settings/' + s[0].slice(2)" :class="sec===s[0] && 'on'" @click.prevent="secGo(s[0])"><span x-text="s[1]"></span><span class="secmark" x-show="secMark(s[0])" x-text="secMark(s[0])"></span></a>
+    </div></template>
   </nav>
   <template x-if="settings"><div class="secbody">
-    <div class="card" id="s-health">
+    <div class="card" id="s-health" x-show="sec==='s-health'">
       <div class="row"><h2 style="margin:0;flex:1">Health</h2>
         <button class="btn ghost sm" @click="loadHealth()" :disabled="!health" x-text="health ? 'Check again' : 'Checking…'"></button></div>
       <p class="sub">Everything the agent needs outside its own program.</p>
@@ -584,7 +588,7 @@
       </table>
     </div>
     <template x-if="setup"><div>
-    <div class="card" id="s-apis">
+    <div class="card" id="s-apis" x-show="sec==='s-apis'">
       <div class="row"><span class="stepn">1</span><h2 style="margin:0;flex:1">Connect an API</h2><button class="btn sm" @click="addProvider()">Add an API</button></div>
       <p class="sub">Any OpenAI-compatible address works. Connect, then tick the models you want from it.</p>
       <template x-for="(p,pi) in setup.providers" :key="p.id">
@@ -637,7 +641,7 @@
                       <div class="checks"><span class="small muted">Reads</span><span class="chip">text</span>
                         <template x-for="k in [['image','images'],['audio','audio'],['video','video'],['pdf','PDF']]" :key="k[0]">
                           <label class="chip check" :class="m.inputs.includes(k[0]) && 'on'"><input type="checkbox" :checked="m.inputs.includes(k[0])" @change="toggle(m.inputs, k[0])"><span x-text="k[1]"></span></label></template></div>
-                      <div class="checks"><span class="small muted">Thinking levels</span>
+                      <div class="checks"><span class="small muted" title="Tick the levels this model accepts. With none ticked, low, medium and high are offered.">Thinking levels</span>
                         <template x-for="e in ['none','minimal','low','medium','high']" :key="e">
                           <label class="chip check" :class="m.efforts.includes(e) && 'on'"><input type="checkbox" :checked="m.efforts.includes(e)" @change="toggle(m.efforts, e); fixEfforts()"><span x-text="e"></span></label></template></div>
                       <div class="checks"><span class="small muted">Price per million</span>
@@ -677,7 +681,7 @@
       </template>
     </div>
 
-    <div class="card" id="s-models">
+    <div class="card" id="s-models" x-show="sec==='s-models'">
       <div class="row"><span class="stepn">2</span><h2 style="margin:0;flex:1">Give each job a model</h2></div>
       <p class="sub">Each list shows the ticked models of the right kind, from all your APIs. Changes apply to the next message.</p>
       <div class="jobs">
@@ -697,6 +701,7 @@
             <template x-for="e in effortsOf(setup.mindwire.model)" :key="e"><option :value="e" x-text="'thinking: ' + e" :selected="e===setup.mindwire.effort"></option></template></select>
           <span class="jc"><template x-if="credit(setup.mindwire.model || setup.agent.model)"><span class="credit" :class="creditClass(credit(setup.mindwire.model || setup.agent.model))" :title="credit(setup.mindwire.model || setup.agent.model).detail" x-text="credit(setup.mindwire.model || setup.agent.model).text"></span></template></span>
         </div>
+        <p class="small muted" style="margin:2px 0 10px">A thinking level can be chosen for every chat model: low, medium and high unless you marked other levels on the model under APIs. If a model's server does not accept the level, the agent asks again without it, so a task never fails because of it.</p>
         <div class="job">
           <div class="jt"><b>Memory search</b><span>Needs an embeddings model</span></div>
           <select x-model="setup.embedding"><option value="">Choose…</option>
@@ -733,14 +738,14 @@
     </div>
     </div></template>
 
-    <div class="card" id="s-behaviour">
+    <div class="card" id="s-behaviour" x-show="sec==='s-behaviour'">
       <h2>Behaviour</h2>
       <div class="row" style="margin:6px 0 4px"><label><input type="checkbox" x-model="settings.mindwire_enabled"> Mind-wire enabled</label></div>
       <h3>Standing instructions, added to every prompt</h3>
       <textarea rows="4" x-model="settings.extra_instructions"></textarea>
       <div class="row" style="margin-top:8px"><button class="btn" @click="saveSettings()">Save</button><span class="muted small" x-text="saved"></span></div>
     </div>
-    <div class="card" id="s-prompts">
+    <div class="card" id="s-prompts" x-show="sec==='s-prompts'">
       <h2>System prompts</h2>
       <p class="sub">The base instructions each brain starts from, exactly as they are sent. After the agent's prompt the program adds your standing instructions, the date and environment, the working state, and the recalled memories and skills; the Raw tab shows the complete message of any run. An edited prompt is used from the next message on.</p>
       <template x-if="prompts"><div>
@@ -759,9 +764,9 @@
           <span class="small oktext" x-text="promptsSaved"></span></div>
       </div></template>
     </div>
-    <div class="card" id="s-telegram">
+    <div class="card" id="s-telegram" x-show="sec==='s-telegram'">
       <h2>Telegram</h2>
-      <p class="sub">Talk to the agent from Telegram. Create a bot with @BotFather, paste its token here, then send the bot a message and approve the chat below.</p>
+      <p class="sub">Talk to the agent from Telegram. Create a bot with @BotFather, paste its token here, then send the bot a message and approve the chat below. Later chats can also be approved from Telegram: every approved chat gets a message with Approve and Deny buttons.</p>
       <div class="row" style="margin-bottom:8px">
         <span class="tag" :class="settings.tg_bot && !settings.tg_error ? 'ok' : settings.telegram_on ? 'bad' : ''"
           x-text="settings.tg_bot && !settings.tg_error ? 'connected as ' + settings.tg_bot : settings.telegram_on ? (settings.tg_error ? 'not connected' : 'connecting…') : 'no bot token'"></span>
@@ -786,8 +791,13 @@
         <div class="row" style="margin-top:8px"><input x-model="tgChat" placeholder="Add a chat id by hand" style="width:220px" @keydown.enter="tgAddChat()">
           <button class="btn ghost sm" @click="tgAddChat()" :disabled="!tgChat.trim()">Allow</button></div>
       </div>
+      <h3>In the chat</h3>
+      <p class="small muted" style="margin:0 0 8px">Write or speak to the bot, send photos and files (several sent together become one task), share a location, or reply to an earlier message to point the agent at it. While it works, a Stop button sits under its progress message. These commands are in Telegram's menu button:</p>
+      <table class="cmds">
+        <template x-for="c in (settings.tg_commands || [])" :key="c[0]"><tr><td><code x-text="c[0]"></code></td><td class="small" x-text="c[1]"></td></tr></template>
+      </table>
     </div>
-    <div class="card" id="s-signin">
+    <div class="card" id="s-signin" x-show="sec==='s-signin'">
       <h2>Sign-in</h2>
       <p class="sub" x-text="auth.password_set ? (auth.from_config ? 'A password is set in config.json. Setting one here replaces it.' : 'This page asks for a password. Changing it signs out every other browser.') : 'No password is set: anyone who can reach this page can use the agent. Set one before opening it to other machines.'"></p>
       <div class="form">
@@ -803,7 +813,50 @@
         <span class="small oktext" x-text="pw.msg"></span><span class="small badtext" x-text="pw.err"></span>
       </div>
     </div>
-    <div class="card" id="s-backups" x-show="backups">
+    <div class="card" id="s-network" x-show="conf && sec==='s-network'">
+      <template x-if="conf"><div>
+        <h2>Network access</h2>
+        <p class="sub">Who can open this page. The agent can run any command on this computer, so the page opens to the network only when a password is set.</p>
+        <div class="row" style="margin:6px 0 4px">
+          <div class="seg">
+            <button :class="net.access==='local' && 'on'" @click="net.access='local'">This computer only</button>
+            <button :class="net.access==='network' && 'on'" @click="net.access='network'">Other devices on my network</button>
+          </div>
+          <label class="small muted row" style="gap:6px">Port <input type="number" min="1" max="65535" x-model.number="net.port" style="width:96px"></label>
+          <button class="btn" @click="saveNet()" :disabled="netBusy || !netDirty() || (net.access==='network' && !auth.password_set)" x-text="netBusy ? 'Applying…' : 'Apply'"></button>
+          <span class="small oktext" x-text="netMsg"></span>
+        </div>
+        <p class="small note" x-show="net.access==='network' && !auth.password_set">Set a password first, under <a href="#/settings/signin" @click.prevent="secGo('s-signin')">Sign-in</a>. Then come back here and apply.</p>
+        <p class="small badtext" x-show="conf.listen_error" x-text="conf.listen_error"></p>
+        <div x-show="conf.access==='network'">
+          <p class="small" style="margin:10px 0 4px" x-text="conf.addresses.length ? 'Open it from another device on the same network at:' : 'This computer has no network address at the moment.'"></p>
+          <template x-for="u in conf.addresses" :key="u"><div><a :href="u" target="_blank" rel="noopener" x-text="u"></a></div></template>
+          <p class="small muted" style="margin-top:8px">If it does not open there, allow mindwire through the firewall of this computer for private networks. The page is plain http: fine on a home network, but do not forward the port to the internet.</p>
+        </div>
+      </div></template>
+    </div>
+    <div class="card" id="s-system" x-show="conf && sec==='s-system'">
+      <template x-if="conf"><div>
+        <h2>Limits, recall and folders</h2>
+        <p class="sub">A change applies at once, without a restart.
+          <span x-text="conf.config_file ? 'A value saved here replaces the one in ' + conf.config_file + '.' : 'No config.json is needed: what is not set here uses the built-in value.'"></span>
+          <span x-text="'The data folder is ' + conf.data_dir + '; it is the one thing set outside this page, because these settings are kept in it.'"></span></p>
+        <template x-for="g in confGroups()" :key="g.name"><div>
+          <h3 x-text="g.name"></h3>
+          <div class="form">
+            <template x-for="f in g.fields" :key="f.key">
+              <label><span x-text="f.label"></span>
+                <input :type="f.type==='text' ? 'text' : 'number'" :step="f.type==='float' ? '0.01' : '1'" :min="f.type==='text' ? null : f.min" :max="f.type==='text' ? null : f.max" x-model="confEdit[f.key]" @keydown.enter="saveConf()">
+                <span class="small muted" x-show="f.help" x-text="f.help"></span>
+                <a class="small" href="#" x-show="String(f.value) !== String(f.base)" @click.prevent="confReset(f)" x-text="'Put back to ' + (f.base === '' ? 'empty' : f.base)"></a>
+              </label>
+            </template>
+          </div>
+        </div></template>
+        <div class="row" style="margin-top:12px"><button class="btn" @click="saveConf()" :disabled="!confDirty()">Save</button><span class="muted small" x-text="confMsg"></span></div>
+      </div></template>
+    </div>
+    <div class="card" id="s-backups" x-show="backups && sec==='s-backups'">
       <template x-if="backups"><div>
         <div class="row"><h2 style="margin:0;flex:1">Backups</h2><button class="btn" @click="backupNow()" :disabled="backingUp" x-text="backingUp ? 'Backing up…' : 'Back up now'"></button></div>
         <p class="sub" x-text="'One automatic backup a day of the database and the agent\'s own tools. The newest ' + backups.keep + ' are kept in ' + backups.dir"></p>
@@ -917,6 +970,7 @@
       <div class="row"><input x-model="node.node.kind" placeholder="Kind" :disabled="!!node.node.id" style="width:130px">
         <select x-model="node.node.status" x-show="node.node.id"><option x-text="node.node.kind==='thread' ? 'active (open)' : 'active'" value="active"></option><option>superseded</option><option x-show="node.node.kind==='thread' || node.node.status==='closed'">closed</option></select></div>
       <input x-model="node.node.title" placeholder="Title" style="width:100%;margin:8px 0">
+      <input x-model="node.node.summary" placeholder="Short description: shown in place of long details (mind-wire writes one if empty)" style="width:100%;margin:0 0 8px">
       <textarea rows="7" x-model="node.node.body" placeholder="Details"></textarea>
       <div class="small muted" x-show="node.node.meta" x-text="'Meta: ' + node.node.meta"></div>
       <div class="row" style="margin-top:8px"><button class="btn" @click="saveNode()" :disabled="!node.node.title.trim()">Save</button>
@@ -932,7 +986,7 @@
       <div x-show="node.history.length"><h3>Previous versions — nothing is deleted</h3>
         <template x-for="h in node.history"><div class="step">
           <div class="small muted" x-text="'Version ' + h.version + ' · replaced ' + when(h.changed_at) + ' by ' + (h.changed_by==='user' ? 'you' : h.changed_by) + (h.reason ? ' — ' + h.reason : '')"></div>
-          <pre class="raw" x-text="h.title + ' [' + h.status + ']\n' + h.body"></pre></div></template></div>
+          <pre class="raw" x-text="h.title + ' [' + h.status + ']\n' + (h.summary ? 'Summary: ' + h.summary + '\n' : '') + h.body"></pre></div></template></div>
     </div>
   </div>
 </template>

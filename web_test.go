@@ -95,7 +95,7 @@ func TestHistoryStopsAtANewConversation(t *testing.T) {
 	// what was said on the web page is in front of the agent when the next message comes from Telegram, and the other way round
 	res, _ := app.db.Exec(`INSERT INTO runs(channel, prompt, started_at) VALUES('web','p',?)`, now())
 	next, _ := res.LastInsertId()
-	app.cfg.HistoryExchanges = 2
+	app.conf().HistoryExchanges = 2
 	if ex := app.lastExchanges(&Run{ID: next, Channel: "web"}); len(ex) != 4 {
 		t.Fatalf("the last exchanges of both channels, and none from before the new conversation: %d", len(ex))
 	}

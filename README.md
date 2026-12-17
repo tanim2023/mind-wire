@@ -60,7 +60,7 @@ The agent answers; mind-wire is how it improves. Mind-wire is not a second assis
 |---|---|---|
 | Triggered by | a user message, a reminder | the end of an agent run, after `mindwire_quiet_seconds` of quiet, when there is a new or changed memory. Without one: 5 unread user messages, a run where a tool failed and then worked, or once a day for leftovers |
 | Sees | fresh context (below) | the new or changed memories with their nearest existing ones, the unread chat, and one line per run that used tools. It opens a run itself (`read_run`: what was said and every tool call) when the run looks worth learning from. Long messages and long tool output are shown by their start and end; `read_message` gives any of them whole, so nothing is out of its reach |
-| Tools | `search_memory`, `add_memory`, `update_memory`, `search_history`, `reminder`, `bash` | `search_memory`, `add_memory`, `update_memory`, `read_run`, `read_message`, `set_working_state`, `rate_memory`, `review_kind`, and with the graph index `query_graph` (read-only Cypher). The agent reaches the same queries from its shell through a starter skill |
+| Tools | `search_memory`, `add_memory`, `update_memory`, `search_history`, `reminder`, `bash` | `search_memory`, `add_memory`, `update_memory`, `read_run`, `read_message`, `set_working_state`, `rate_memory`, `review_kind`, `query_graph` (read-only SQL over the memory graph). The agent reaches the same queries from its shell through a starter skill |
 | Talks to the user | yes | never |
 | Turn limit | `max_steps` (default 30), with a warning 3 turns before the end, and `run_token_budget` (warning at 70%) | 8 per batch, up to 5 batches per wake-up |
 
@@ -78,37 +78,46 @@ Everything is in `data/agent.db`.
 |---|---|
 | `runs` | one row per prompt or mind-wire wake-up, with its statistics, the exact request it started with, and the memories it used or wrote |
 | `messages` | user messages, model replies, tool calls and results, each with a `review` status (unchecked, pending, done) |
-| `nodes`, `edges` | the memory graph; each node has a kind, name, description, optional meta, an embedding and a `review` status |
+| `nodes`, `edges` | the memory graph; each node has a kind, name, description, an optional summary, optional meta, an embedding and a `review` status |
 | `node_history` | every previous version of every node |
 | `schedules` | reminders |
 | `attachments` | files sent to or by the agent |
 | `settings` | everything changed in the web page: providers and models, prompts, the Telegram token, the password hash, approvals. These take precedence over `config.json` |
 
-Two full-text indexes (`nodes_fts`, `messages_fts`) support keyword search. Embeddings are stored as blobs.
+Two full-text indexes (`nodes_fts`, `messages_fts`) support keyword search. Embeddings are stored as blobs in `nodes.embedding`, with one bit per number of each in `nodes.ebits`. There is no other store: no vector database and no graph database.
 
-### The graph index (LadybugDB)
+### Vector search
 
-The normal build (`sh build.sh`) also keeps the memory graph in [LadybugDB](https://ladybugdb.com), an embedded graph database, in `data/graph.lbug`. It does three jobs:
+Every vector is kept in full in SQLite. What is held in RAM depends on how much memory there is, and is decided at start:
 
-- **Vector search through an index** (HNSW) instead of comparing the query with every vector, so the vectors no longer sit in RAM and search stays fast as memory grows.
-- **Filtered vector search**: "the best skills" is searched inside the skills, not picked out of the overall best.
-- **Cypher queries** over the graph for mind-wire and the agent (read-only).
+| | Exact | Compact |
+|---|---|---|
+| When | fewer than `exact_search_max` memories (default 20,000) | that many or more |
+| In RAM per memory | the full vector: about 4 KB at 1,024 numbers | one bit per number (its sign): 128 bytes at 1,024 numbers |
+| In RAM for a million memories | about 4 GB | about 128 MB |
+| A search | compares the query with every vector | compares the query's bits with every row of bits, then reads the closest few hundred vectors in full from SQLite and compares those exactly |
 
-Vector search goes through the index only from `graph_search_min` memories on (default 20,000). Below that the vectors are kept in RAM (about 4 KB each at 1,024 numbers) and compared one by one, which gives the same result in well under a millisecond. The reason is stability: a crash inside the engine takes the whole agent down and cannot be caught, and one happened in exactly this search. With the search in RAM the engine is not touched when a prompt arrives. The index is still kept up to date and serves the Cypher queries. Set `graph_search_min` to 0 to search through the index always.
+In compact mode the scores are still exact, because the final comparison uses the full vectors. What the bits can cost is a memory that belongs among the best but was not among the candidates. To keep that rare, the bits pick 8 times as many candidates as results are wanted, and at least 200; and a memory that contains the words of the query is always scored, whatever its bits say. Kind and status are filtered inside the scan, so "the best skills" is searched among the skills and not picked out of the overall best.
 
-SQLite stays the record; the graph index is a copy that can always be rebuilt from it. Every memory write goes to SQLite first and is then copied to the index. At each start the two are compared and differences are repaired: a missing, damaged or foreign `graph.lbug` (for example after copying the data folder to another machine or operating system) is simply rebuilt. A small difference is fixed before the agent starts; a large one is built in the background (about 70 memories a second on a laptop). Meanwhile search compares the query with every vector: held in RAM below `graph_search_min`, read from the database row by row above it, which is slower but never holds all the vectors in RAM at once. History, review status and backups all stay in SQLite, so nothing is lost if the index is deleted.
+Measured on the development machine (a 16-thread desktop processor): one scan over the bits of a million vectors of 1,024 numbers takes about 5 ms on all cores and 14 ms on one. On 159 real memories of the author's own agent (1,024 numbers each), the bits put 96.7% of the true ten nearest among the best 20 and 99.7% among the best 40; how well this holds depends on the embedding model, so it is worth measuring again after changing it.
 
-The index is only trusted when the last run closed it in order. While it is open a marker file, `data/graph.lbug.open`, exists; a clean stop (Ctrl+C) removes it. If the marker is still there at the next start (the process was killed or crashed), the index is thrown away and built again, because the engine can crash the whole process on a half-written index file and such a crash cannot be caught.
+There is nothing to build, rebuild or repair: a new memory adds its bits to the block in RAM, and a start reads `ebits` from SQLite (128 bytes per memory, not 4 KB). A database from before the bits were kept gets them at its first start. Set `exact_search_max` to 0 to use compact mode always. The Health panel (row "Vector search") shows the mode and the RAM it takes.
 
-A plain build (`sh build.sh plain`) has no graph index and works as before: vectors are held in RAM and compared one by one, which is fine up to some tens of thousands of memories. The Health panel (row "Graph index") shows which one is in use.
+Earlier versions kept a copy of the graph in LadybugDB (`data/graph.lbug`). It is no longer used; the file and the `data/graph-ext` folder are deleted at the first start of this version. Nothing is lost with them: they were a copy of what SQLite holds.
+
+### Graph queries
+
+Questions about the shape of memory that search cannot answer (how two memories are connected, which are the most connected, counts by kind or by relation) are asked in SQL: `query_graph` for mind-wire, `GET /api/graph/query?q=` for the agent. One `SELECT` per call (it may start with `WITH`, so recursive queries work), only over the tables `nodes` and `edges`, on a second connection that SQLite itself keeps from writing. At most 60 rows come back, as text.
 
 ### Memory search
 
-A query is embedded and the closest node vectors are found (through the graph index, or by comparing with every vector when there is none; both give the same result). The raw similarity is turned into a **match score from 0 to 100**: embedding models give even unrelated text a fair similarity, so everything at or below `similarity_floor` counts as 0. A node that also contains the query's keywords gets 10 points more. Results are the best `top` nodes at or above `min_score` (defaults 5 and 50; the agent can pass its own). Superseded nodes are skipped unless asked for. If the embedding server is down, search falls back to keyword order.
+A query is embedded and the closest node vectors are found (see [Vector search](#vector-search)). The raw similarity is turned into a **match score from 0 to 100**: embedding models give even unrelated text a fair similarity, so everything at or below `similarity_floor` counts as 0. A node that also contains the query's keywords gets 10 points more. Results are the best `top` nodes at or above `min_score` (defaults 5 and 50; the agent can pass its own). Superseded nodes are skipped unless asked for. If the embedding server is down, search falls back to keyword order.
 
 Scores depend on the embedding model and on the length of the query (very short prompts score everything higher). If unrelated memories show up, raise `similarity_floor`; if relevant ones are missed, lower it.
 
 When a node is added, an existing node with the same kind and name, or a cosine similarity of 0.93 or more, is returned instead of creating a duplicate.
+
+**Summaries and reading a memory whole.** Lists of memories (the starting context, search results, graph walks) show each description whole when it is short. A longer one is shown by its **summary** (one or two sentences on what it holds), or by its start until it has one, followed by a line saying how to read all of it: `search_memory` with `node_ids` and `full=true`, a page of 12,000 characters at a time (`from` for the next page). A long skill also tells the agent to read it whole before following it. The agent may give a summary when it stores a long memory; mind-wire writes one for every description over about 400 characters that has none, and fixes summaries that no longer match. The summary is kept in `node_history` like every other field, and you can edit it on the Memory tab.
 
 ### Learning from use
 
@@ -128,14 +137,26 @@ The agent has six tools, and their definitions are sent with every model call:
 
 | Tool | What it does |
 |---|---|
-| `search_memory` | search by meaning and keywords (`query`, `min_score` default 50, `top` default 5, optional `kind`), or walk the graph from `node_ids`; `list` gives every memory as one line (a page at a time), `audit` reports unconnected memories, connections to superseded ones and duplicates |
-| `add_memory` | a list of nodes (name, description, kind, optional meta) and/or connections (from, to, relation) |
+| `search_memory` | search by meaning and keywords (`query`, `min_score` default 50, `top` default 5, optional `kind`), or walk the graph from `node_ids` (`relation` follows one kind of connection), or read `node_ids` whole with `full=true` (in pages, `from`); `list` gives every memory as one line (a page at a time), `audit` reports unconnected memories, connections to superseded ones and duplicates |
+| `add_memory` | a list of nodes (name, description, optional summary, kind, optional meta) and/or connections (from, to, relation) |
 | `update_memory` | change nodes (with a reason; the old version is kept) and add or remove connections |
-| `search_history` | keyword search over the raw chat log, or read one message in full |
+| `search_history` | keyword search over the raw chat log (snippets with message ids); read one message whole with `message_id` (in pages, `from`), or the conversation around one with `around` (the messages just before and after it, each shortened) |
 | `reminder` | wake up later with a note: once, every N minutes until a date, or every N minutes a set number of times |
 | `bash` | one shell in the workspace, for everything else. The agent can give a call a short `name` for its purpose ("website dev", "browser run"); the web chat and Telegram show that name instead of "bash" |
 
-**Skills replace all other tools.** A skill is a memory of kind `skill`: a proven way to do a task in the shell, with the exact commands and the pitfalls. The most relevant skills are placed in each fresh context, the agent can search for more, and mind-wire writes and improves them from what the agent actually did. A few starter skills are added on first start (send a file, run Python with `uv`, write and edit files, fetch a web page, keep reusable scripts, transcribe audio). Reusable scripts live in `workspace/tools/` and are described by a skill.
+**Skills replace all other tools.** A skill is a memory of kind `skill`: a proven way to do a task in the shell, with the exact commands and the pitfalls. The most relevant skills are placed in each fresh context, the agent can search for more, and mind-wire writes and improves them from what the agent actually did. A few starter skills are added on first start (send a file, run Python with `uv`, read and edit files with `mw`, fetch a web page, keep reusable scripts, transcribe audio). Reusable scripts live in `workspace/tools/` and are described by a skill.
+
+**Built-in file commands (`mw`).** Reading, searching and editing files is built into the program, but not as tool definitions: it is a command named `mw` in the agent's shell, and the agent learns about it from a skill in memory, like every other skill. So it costs no tokens in a conversation that has nothing to do with files, and it is there when a task calls for it. In coding mode the system prompt names it, so it does not depend on recall there.
+
+| Command | What it does |
+|---|---|
+| `mw read FILE [FROM TO]` | shows a file with line numbers, 300 lines at a time, and says how to read on |
+| `mw search PATTERN [PATH]` | finds lines by regular expression under a folder: `-i` ignore case, `-F` plain text, `-g '*.go'` only such files, `-C 2` lines around, `-l` file names only. At most 80 matching lines, then a count of the rest |
+| `mw files [GLOB] [PATH]` | lists files, e.g. `mw files 'web/**/*.js'` |
+| `mw edit FILE` | changes part of a file. The change comes on standard input as one or more blocks: `<<<<<<< SEARCH`, the exact lines now in the file, `=======`, the new lines, `>>>>>>> REPLACE`. A SEARCH text must fit exactly one place (`--all` for every place); if it does not, the answer says why: found several times and at which lines, or from which line it stops fitting and what the file has there. Nothing is written unless every block fits |
+| `mw write FILE` | creates a file from standard input; an existing file is only overwritten with `--replace`, and never with empty input |
+
+A file is written through a temporary file beside it, so a failure never leaves half a file. Windows line ends are kept. Search and files skip `.git`, `node_modules`, `.venv`, `venv`, `__pycache__`, binary files and files over 2 MB. The command is the program itself (`mindwire tool read ...`); at every start a small script `data/bin/mw` is written and that folder is put first on the PATH of the agent's shell. You can use it yourself the same way. The code is in `filetools.go`.
 
 **Sending files.** The agent puts files in `workspace/outbox/`. After the run they are attached to the answer and moved to `workspace/sent/<run>/`.
 
@@ -152,7 +173,7 @@ For each user message the agent builds one system message and a short history:
 | System prompt (built-in or edited in Settings) and standing instructions | fixed |
 | Environment (time, OS, shell, workspace path, channel; on Telegram also the style rules) | fixed |
 | The kinds of memory in use, with their meanings | one line per kind |
-| Working state (goals and key facts), maintained by mind-wire | about 1,200 characters by instruction, 2,000 hard cap |
+| Working state (who the user is and current goals), maintained by mind-wire | 600 characters; a longer text is refused |
 | Pinned rules | at most 5, by name only |
 | Recalled memories of every kind: rules, open threads, skills, facts and the rest | one search over the whole memory with the prompt (and the prompt plus the last exchange); those that match at least `recall_min_score` (50), at most `recall_top` (5) of one kind and 2 × `recall_top` + 2 (12) in all. Shown grouped: rules 300 characters, threads 400, memories 500 with 4 connections, skills 700 |
 | The last exchange on the same channel | the user's message and the agent's answer (2,000 characters each), plus a short note of the tools the agent used, their results and failures. `history_exchanges` sets how many |
@@ -171,7 +192,7 @@ Within a single prompt the agent loops normally, and the context grows with each
 - While the prompt is under half of `context_tokens`, nothing else is touched. Above that, the oldest tool results are shortened to 300 characters (again naming their file) until the prompt is back under 40%. The last two steps are never shortened.
 - Three turns before `max_steps` the agent is warned, so it can save a `task_state` memory: what is done, what remains, where the files are. At the limit it stops and reports. Say "continue" and a fresh context picks the work up from that memory.
 - Every shell command is a tracked terminal. At most 3 run at a time: the one the agent is waiting for, and up to 2 it started with `background=true` (a dev server, a watcher), whose output goes to `.tmp/terminals/<id>.log`. A background command keeps running after the answer, until it ends, the agent stops it (`stop=<id>`), you stop it, or the agent shuts down. The page shows the running commands above the message box, each with its name, how long it has run and a stop button, and a new task is told which ones are still running.
-- Coding mode widens these limits for one task: `coding_context_tokens`, `coding_max_steps` and `coding_token_budget` replace the three settings above, a tool result is shown up to 16,000 characters instead of 4,000, and the system prompt gains a short note: coding mode is on, and the agent should look for coding skills (such as `read_file` or `edit_file`, or any other helper the task needs) or make and save the ones it lacks. Turn it on with the `</>` button in the message box, or by starting the message with `/code` (this works in Telegram and the API too). It holds for that task only: the next prompt is a normal one again. A message sent while the task is running joins it, so it stays in coding mode.
+- Coding mode widens these limits for one task: `coding_context_tokens`, `coding_max_steps` and `coding_token_budget` replace the three settings above, a tool result is shown up to 16,000 characters instead of 4,000, and the system prompt gains a short note: coding mode is on, the built-in `mw` command is there for reading, searching and editing files, and the agent should look for skills about the project (how its tests are run, how it is built) and save the helpers it lacks. Turn it on with the `</>` button in the message box, or by starting the message with `/code` (this works in Telegram and the API too). It holds for that task only: the next prompt is a normal one again. A message sent while the task is running joins it, so it stays in coding mode.
 - A run also stops and reports after `run_token_budget` tokens, or when the prompt passes 85% of `context_tokens`. Tokens the provider reports as cached count as a tenth in this budget, which is about what they cost. At 70% of the budget the agent is told once to stop exploring and do the work.
 - **Talking to the agent while it works.** A message sent while a task is running (from the web page or from Telegram) does not wait in a queue and does not start a second task: it is handed to the running task, labelled as sent meanwhile, and the agent sees it before its next turn and carries on. If it arrives while the final answer is being written, the agent takes one more turn so the message is not left unanswered. A Telegram chat that writes into a task started elsewhere (for example from the web page) gets that task's progress and its answer too. This applies to tasks started from the web page or Telegram; scheduled tasks and API calls still run one after another.
 - **Not waiting for ever.** A model that sends nothing for 10 minutes before its first sign of life, or for 5 minutes in the middle of an answer, is given up on and the task ends with an error that says so. Embeddings get 3 minutes; the search for memories at the start of a task gets 90 seconds and then falls back to keywords, and the page says when it is waiting for the embedding model. A bug inside one task ends that task with an error instead of stopping the agent. The page reconnects by itself when its connection to a running task drops.
@@ -240,11 +261,11 @@ The server listens on localhost by default and refuses requests from other websi
 - An OpenAI-compatible endpoint with a tool-calling chat model and an embedding model (Ollama works).
 - [`uv`](https://docs.astral.sh/uv/) on the PATH, for Python tools and voice transcription.
 - Git Bash on Windows (the agent's shell).
-- Go, only if you build from source. For the build with the graph index also a C compiler (Windows: MinGW-w64 gcc).
+- Go, only if you build from source. No C compiler is needed.
 
 ### Start
 
-**From a package someone shared with you:** unpack it, copy `config.example.json` to `config.json`, edit `base_url` and the models, and start `mindwire.exe` (`./mindwire` on Linux and Mac). `data` and `workspace` are created next to it.
+**From a package someone shared with you:** unpack it and start `mindwire.exe` (`./mindwire` on Linux and Mac). No `config.json` is needed: open the page and set the provider and models in Settings. `data` and `workspace` are created next to it.
 
 **From source:**
 
@@ -257,16 +278,16 @@ This makes two things:
 
 | | |
 |---|---|
-| `mindwire/` | the app folder: `mindwire.exe`, the LadybugDB library file (`lbug_shared.dll` plus OpenSSL's `libssl-3-x64.dll` and `libcrypto-3-x64.dll` on Windows, `liblbug.so` on Linux, `liblbug.dylib` on Mac), `config.example.json` and this README. Everything needed to run is in here; the library file must stay next to the exe |
+| `mindwire/` | the app folder: `mindwire.exe` (`mindwire` on Linux and Mac), `config.example.json` and this README. The exe is all that is needed to run |
 | `dist/mindwire-<system>.zip` | the same files packed for sharing. It never contains your `config.json`, `data` or `workspace` |
 
-The first run downloads the LadybugDB library and its vector add-on for your system; the add-on is packed into the exe. Build on each operating system you want to run on. `sh build.sh plain` builds without LadybugDB: pure Go, a single file, no C compiler.
+The build is pure Go and makes a single file. Build on each operating system you want to run on.
 
 **Where your own files live.** The agent looks for `config.json` in the folder it is started from, then next to the exe, then one folder above the exe. `data` and `workspace` are found relative to `config.json`. So either keep `config.json`, `data` and `workspace` in the project folder and start `mindwire/mindwire.exe` (the layout while developing), or put all three inside the app folder so that one folder holds everything.
 
-**Moving to another machine:** copy `config.json`, `data` and `workspace`, and put the app folder built for that system with them. The graph index rebuilds itself on the first start if it cannot be used as it is. Skills that name the old folder by its full path are corrected by the agent as it meets them.
+**Moving to another machine:** copy `config.json`, `data` and `workspace`, and put the app folder built for that system with them. Everything the agent knows is in `data/agent.db`, so there is nothing to rebuild. Skills that name the old folder by its full path are corrected by the agent as it meets them.
 
-Open http://127.0.0.1:8765. After the first start, providers, models, the Telegram bot, the password and the prompts are all managed in Settings; `config.json` is only read for the values in the [Configuration](#configuration) table.
+Open http://127.0.0.1:8765. Everything is managed in Settings: providers, models, the Telegram bot, the password, the prompts, network access and the limits. See [Configuration](#configuration).
 
 ### The web page
 
@@ -277,11 +298,11 @@ Open http://127.0.0.1:8765. After the first start, providers, models, the Telegr
 | **Memory** | Search, read, edit and add memories and skills, as a list or as a graph. Each shows whether mind-wire has reviewed it. |
 | **Activity** | Overview: tokens and cost today, totals, charts. Runs: every prompt and mind-wire wake-up, step by step. Live: what the agent and mind-wire are doing now. |
 | **Raw** | Exactly what one run sent to the model and got back: the system message, the tool definitions, the messages, the model's thinking, every tool call and result. Readable, or as the raw JSON, with copy buttons. |
-| **Settings** | Health, Connect an API, Give each job a model, Behaviour (standing instructions, mind-wire on or off), System prompts, Telegram, Sign-in, Backups. |
+| **Settings** | One section at a time, chosen in the menu beside it (a row of buttons on a phone): Health, APIs, Models for each job, Behaviour (standing instructions, mind-wire on or off), System prompts, Limits and folders, Telegram, Sign-in, Network access, Backups. Each section has its own address, such as `#/settings/telegram`, so a reload or the Back button keeps the place. The menu marks a section that has changes not saved yet, and shows how many Telegram chats wait for approval. |
 
 **Conversations.** *New conversation* empties the window and makes the next message start without the last exchange. Nothing is deleted: memory is kept and old chats can still be searched. The window opens with the last 10 messages of the current conversation, and scrolling to the top loads 10 more of it each time. *Show earlier messages* goes further back, 10 at a time, into the conversations before it; a line marks where each one began. The web page and Telegram are one conversation: a message on one continues what was said on the other, and `/new` on Telegram starts a new conversation on the page too.
 
-**Search and commands.** `Ctrl K` (or the Search button) opens one box that searches memory by meaning, jumps to any page and runs actions such as *New conversation* or *Watch mind-wire*. `/` puts the cursor in the message box.
+**Search and commands.** `Ctrl K` (or the Search button) opens one box that searches memory by meaning, jumps to any page or Settings section and runs actions such as *New conversation* or *Watch mind-wire*. `/` puts the cursor in the message box.
 
 **The Memory panel** beside the chat draws only the memories of one answer, not the whole graph: blue were in its starting context, purple are skills in the context, grey were looked up while working, amber were updated and green are newly added. It updates while the agent works; the *memory* link under any answer shows that answer's picture.
 
@@ -338,7 +359,28 @@ Telegram shows a round voice message only for OGG/Opus audio. DeepInfra and Open
 2. Paste its token in Settings → Telegram and click *Save and connect*. The token is checked with Telegram first, then the bot connects at once, with no restart. It can be replaced or removed there, and it is never shown again.
 3. Send the bot any message, then approve the chat under Settings → Telegram. A chat can also be allowed by typing its number.
 
-Only approved chats reach the agent. `/new` starts a fresh conversation (the next message is sent without the last exchange), `/stop` stops the task that is running, `/stats` shows today's usage (all three are in Telegram's menu button). While the agent works the chat shows "typing…" and one message that is edited in place: what it is doing now, what it said in this turn, and the names of the tools used so far. Tables in an answer are sent as short labelled lines, because Telegram has no tables. Reminder results are sent to every approved chat.
+Only approved chats reach the agent. Once one chat is approved, later ones can be let in from Telegram: when a new chat writes to the bot, every approved chat gets a message with *Approve* and *Deny* buttons. Approve only people you trust, because an approved chat can use everything the agent can do on the computer.
+
+What can be sent: text, voice messages, photos and files (several sent together as an album become one task), a location or a contact. A reply to an earlier message hands the agent that message along with yours, and its picture or file when you send none yourself, so "what is in this picture?" or "why did this fail?" has something to point at.
+
+The commands, all in Telegram's menu button:
+
+| Command | What it does |
+|---|---|
+| `/new` | starts a fresh conversation (the next message is sent without the last exchange) |
+| `/stop` | stops the task that is running; the progress message also has a *Stop* button |
+| `/status` | what the agent is doing right now, the model and thinking level, reminders waiting |
+| `/model` | the chat models as buttons; a tap switches the agent's model |
+| `/think` | the thinking levels of the current model as buttons |
+| `/tasks` | the reminders, each with buttons to pause, resume or delete (delete asks once more) |
+| `/memory words` | the five memories that match best |
+| `/stats` | tasks, tokens, tool calls and cost for today and the last 7 days |
+| `/help` | this list |
+| `/code` in front of a message | that one task in coding mode |
+
+In a group, `/status@yourbot` works too, and a command addressed to another bot is ignored. Anything else that starts with `/` goes to the agent as an ordinary message.
+
+While the agent works the chat shows "typing…" and one message that is edited in place: what it is doing now, what it said in this turn, and the names of the tools used so far. Tables in an answer are sent as short labelled lines, because Telegram has no tables. Reminder results are sent to every approved chat.
 
 **While the agent works** on a Telegram message, one silent status message shows what it is doing: the memories recalled, each tool call with its command and result (✓ or ✗), and whether it is thinking or writing. That message is edited at most once every 3 seconds and only when something changed; if Telegram asks to slow down, the next edit waits as long as it says. It is removed when the answer arrives, so the answer comes as a new message with a notification.
 
@@ -362,7 +404,7 @@ Settings has two steps for models.
 
 | Used for | What you mark |
 |---|---|
-| **Chat** | what it reads besides text (images, audio, video, PDF) and which thinking levels it offers (none, minimal, low, medium, high), and its cost per million input, cached input and output tokens |
+| **Chat** | what it reads besides text (images, audio, video, PDF) and which thinking levels it offers (none, minimal, low, medium, high; with none ticked, low, medium and high can be chosen, and a server that refuses the chosen level is asked again without it), and its cost per million input, cached input and output tokens |
 | **Embeddings** | vector size (0 = the model's own) and the text put before search queries, which some embedding models need |
 | **Image generation** | nothing; the server's `/images/generations` is used |
 | **Speech to text** | nothing; the server's `/audio/transcriptions` is used (Gemini: its own API) |
@@ -393,7 +435,13 @@ Only the last user message is used, because the agent builds its own context. `"
 
 ### Configuration
 
-`config.json` (values saved in the web page take precedence):
+Everything is set on the Settings page, and a change applies at once, without a restart:
+
+- **APIs** and **Models for each job**: providers, keys and which model does what.
+- **Network access**: this computer only, or other devices on the network, and the port. Opening to the network needs a password (Sign-in), and the page then lists the addresses to open from another device. The page moves to the new address while the agent keeps running; a port that cannot be used changes nothing.
+- **Limits, recall and folders**: every other value in the table below.
+
+`config.json` is optional. What the page saves is kept in the database and laid over `config.json`, which is laid over the built-in defaults; each field on the page offers to go back to the value below it. Only `data_dir` cannot be set on the page, because the database that holds the settings is in it. To use a file all the same, copy `config.example.json` to `config.json`:
 
 | Key | Meaning | Default |
 |---|---|---|
@@ -402,7 +450,7 @@ Only the last user message is used, because the agent builds its own context. `"
 | `embed_model`, `embed_dims` | first start only: embedding model and vector size (0 = model default) | `qwen3-embedding:8b`, 1024 |
 | `embed_query_prefix` | first start only: text put before search queries; some embedding models need an instruction | set for qwen3-embedding |
 | `telegram_token`, `telegram_allowed_chat_ids` | bot token, used only when none was saved on the Settings page, and pre-approved chats | none |
-| `listen`, `web_password` | address of the web page and API; optional password, used only when none was set on the Settings page | `127.0.0.1:8765`, none |
+| `listen`, `web_password` | address of the web page and API (Settings, Network access, replaces it); optional password, used only when none was set on the Settings page | `127.0.0.1:8765`, none |
 | `data_dir`, `workspace` | database folder; the agent's working folder. Relative paths start from the folder of `config.json` | `data`, `workspace` |
 | `shell` | POSIX shell for the `bash` tool; auto-detected if empty (Git Bash on Windows) | auto |
 | `max_steps`, `run_token_budget`, `context_tokens` | turn limit and token limit per prompt (0 = no token limit); the model's context size | 30, 500000, 24000 |
@@ -413,14 +461,14 @@ Only the last user message is used, because the agent builds its own context. `"
 | `mindwire_quiet_seconds` | quiet time after the last prompt before mind-wire may wake | 120 |
 | `history_keep_days` | raw tool output and model thinking older than this are trimmed once a day; messages, answers and memories are kept (0 = keep everything) | 30 |
 | `backup_keep`, `whisper_model` | backups to keep; speech model size | 7, `small` |
-| `graph_search_min` | below this many memories, vector search runs in RAM instead of through the graph index (0 = always the index) | 20000 |
+| `exact_search_max` | with fewer memories than this, the full vectors are held in RAM and search compares all of them; with more, RAM holds one bit per number and the closest are compared in full from the database (0 = always the second way) | 20000 |
 
 ### Safety
 
 - The agent can run any shell command as your user and write its own code. Run it only on a machine and account where that is acceptable.
-- The web page listens on localhost only and refuses requests that come from other websites. To open it to other machines a password is required: with a `listen` address other machines can reach and no password, the agent does not start, and the password cannot be removed while it is open. Put it behind https: the page itself is served over plain http.
+- The web page listens on localhost only and refuses requests that come from other websites. To open it to other machines (Settings, Network access) a password is required, and it cannot be removed while the page is open to them. If a database opened to the network is ever started without a password, the page stays on localhost until one is set. Put it behind https: the page itself is served over plain http.
 - Wrong passwords are counted per address: five in a row lock sign-in from that address for a minute, and nobody else is locked out.
-- A command that times out or is stopped is ended together with everything it started. Ctrl+C (or a service manager's stop) ends the running task, closes the graph index and the database, and a reminder that was being carried out is run again at the next start.
+- A command that times out or is stopped is ended together with everything it started. Ctrl+C (or a service manager's stop) ends the running task, closes the database, and a reminder that was being carried out is run again at the next start.
 - If the connection to the model drops in the middle of an answer, the agent asks once more; an answer that is cut off twice, or that hit the model's output limit, is delivered with a note saying so.
 - Only one copy can run per address: a second one stops at start-up.
 - `data/agent.db` holds the bot token and provider API keys unencrypted, and `config.json` may too. Keep both private.
@@ -432,7 +480,7 @@ Only the last user message is used, because the agent builds its own context. `"
 
 ### Layout
 
-About 9,600 lines of Go in one package. The plain build has one dependency (`modernc.org/sqlite`, pure Go, so no C compiler is needed); the build with the graph index adds `github.com/LadybugDB/go-ladybug`, which is linked through cgo.
+About 11,200 lines of Go in one package, with one dependency: `modernc.org/sqlite`, which is pure Go, so no C compiler is needed.
 
 | File | Responsibility |
 |---|---|
@@ -443,10 +491,11 @@ About 9,600 lines of Go in one package. The plain build has one dependency (`mod
 | `catalog.go` | what a provider says about its models: kind, inputs, prices, voices, remaining credit |
 | `speech.go` | text to speech and speech to text through OpenAI-compatible servers and Gemini, format fallback |
 | `memory.go` | graph: add with dedupe, update with history, link, hybrid search, traverse |
-| `graph.go` | the graph index seen from the rest of the code: the `GraphIndex` interface, keeping it equal to SQLite (compare at start, copy on every write, rebuild), the check on Cypher from the model |
-| `graph_lbug.go` | LadybugDB behind that interface; compiled only with the `ladybug` build tag |
-| `build.sh` | builds into the app folder `mindwire/` and packs `dist/mindwire-<system>.zip`; downloads the LadybugDB library and vector add-on once (into `lib-ladybug/` and `lbext/`) |
-| `tools.go` | the agent's six tools and mind-wire's own (`query_graph` only with the graph index), starter skills, the outbox, re-embedding |
+| `vectors.go` | vector search: the bits of every vector in RAM, the scan over them, the exact comparison of the closest |
+| `query.go` | read-only SQL over the memory graph for mind-wire and the agent, and the check on what a model may ask |
+| `build.sh` | builds into the app folder `mindwire/` and packs `dist/mindwire-<system>.zip` |
+| `tools.go` | the agent's six tools and mind-wire's own, starter skills, the outbox, re-embedding |
+| `filetools.go` | the built-in `mw` command: read, search, list, edit and write files; the script that puts it in the agent's shell; its skill |
 | `kinds.go` | the kinds of memory: the approved list, kinds the agent proposed, mind-wire's decision on them |
 | `memlist.go` | memory listed a page at a time, and the audit of what in the graph looks out of order |
 | `terminals.go` | the shell commands the agent has running, in front and in the background: limits, logs, stopping |
@@ -457,13 +506,15 @@ About 9,600 lines of Go in one package. The plain build has one dependency (`mod
 | `events.go` | live event streams (per run and global) |
 | `scheduler.go` | reminders, backups, trimming of old raw output |
 | `media.go` | attachments, transcription, Telegram file transfer |
-| `telegram.go` | bot connection and token, long polling, allow-list, the live status message, pacing |
+| `telegram.go` | bot connection and token, long polling, the live status message, pacing, handing a message to the agent |
+| `tgbot.go` | what arrives (albums, replies, locations), the commands, the buttons under messages, approving chats |
 | `tgformat.go` | markdown to Telegram HTML, splitting long answers |
 | `auth.go` | password hash, signed session cookie, sign-in routes, lock after wrong attempts |
+| `settings.go` | what the Settings page can change in place of `config.json`: the fields and their limits, saving, moving the page to another address while running |
 | `web.go` | JSON API, server-sent events, request guard, health, statistics, OpenAI-compatible API |
 | `web/` | the page: `index.html`, `app.js` (Alpine.js), `graph.js` (canvas graph), `charts.js` (SVG charts), `style.css`, `login.html` |
 
-The `web/` folder is embedded in the binary. There is no build step for the front end. Build with `sh build.sh` (or `sh build.sh plain`); check with `go vet ./...` and `go vet -tags "ladybug system_ladybug" .` (the second needs the flags the script sets).
+The `web/` folder is embedded in the binary. There is no build step for the front end. Build with `sh build.sh`; check with `go vet ./...` and `go test ./...`.
 
 ### Life of a prompt
 
@@ -506,9 +557,9 @@ Each run has a replayable stream at `GET /api/run/{id}/events`: `run_start`, `st
 | Chat | `POST /api/chat`, `GET /api/history`, `POST /api/conversation` (`action`: `clear` or `new`), `POST /api/upload`, `GET /api/file/{id}`, `POST /api/run/{id}/stop`, `POST /api/say` (an answer as mp3) |
 | Shell commands | `GET /api/terminals`, `POST /api/terminals/{id}/stop` |
 | Runs and statistics | `GET /api/runs`, `GET /api/run/{id}`, `GET /api/run/{id}/raw`, `GET /api/run/{id}/memory`, `GET /api/run/{id}/events`, `GET /api/events`, `GET /api/mindwire`, `GET /api/stats`, `GET /api/health` |
-| Memory | `GET /api/memory?q=`, `GET /api/graph`, `GET /api/graph/query?q=` (one read-only Cypher statement, text result), `GET /api/node/{id}`, `POST /api/node`, `POST /api/node/{id}` |
+| Memory | `GET /api/memory?q=`, `GET /api/graph`, `GET /api/graph/query?q=` (one read-only SQL statement, text result), `GET /api/node/{id}`, `POST /api/node`, `POST /api/node/{id}` |
 | Schedule and backups | `GET /api/schedules`, `POST /api/schedule`, `POST /api/schedule/{id}`, `GET /api/backups`, `POST /api/backup` |
-| Settings | `GET /api/settings`, `POST /api/settings`, `GET /api/prompts`, `POST /api/prompts`, `POST /api/telegram` (`action`: `token`, `token_remove`, `add`, `approve`, `remove`) |
+| Settings | `GET /api/settings`, `POST /api/settings`, `GET /api/config`, `POST /api/config` (`values`: keys of `config.json` with new values, null to put one back; `access`: `local` or `network`, with `port`), `GET /api/prompts`, `POST /api/prompts`, `POST /api/telegram` (`action`: `token`, `token_remove`, `add`, `approve`, `remove`) |
 | Providers and models | `GET /api/setup`, `POST /api/setup`, `POST /api/role`, `POST /api/models`, `POST /api/image`, `POST /api/speech`, `GET /api/credits` |
 | Sign-in | `GET /api/auth`, `POST /api/login`, `POST /api/logout`, `POST /api/password` |
 | OpenAI-compatible | `GET /v1/models`, `POST /v1/chat/completions` |
@@ -519,27 +570,22 @@ Each run has a replayable stream at `GET /api/run/{id}/events`: `run_start`, `st
 
 Add new tables to `schema` in `db.go` with `IF NOT EXISTS`. For a new column on an existing table, add an `ALTER TABLE` line after the schema is applied; its error is ignored when the column already exists.
 
-### The graph index
+### Vector search and graph queries
 
-`Memory` in `memory.go` is the only writer of the graph. After each SQLite write it calls `mirror(id)` or `mirrorEdge(src, dst, rel)` in `graph.go`, which read the current row and make the index copy equal to it; because they always copy the current state, calls can repeat or arrive in any order. `graphStart` compares SQLite with the index at start (`graphDiff`: a signature of version and vector size per node, and the set of connections) and applies the difference. `graphRebuild` starts the index from nothing after all vectors were re-made.
+`Memory` in `memory.go` is the only writer of memory, and SQLite is the only place it is kept. `load` reads into RAM what search needs: kind, status and track record of every node, the bits of its vector, and the full vectors when there are fewer than `exact_search_max` memories.
 
-Search (`Search`, `topVec`) asks the index for the nearest vectors when it is ready (`graphOn`), and otherwise scans the vectors itself; an error from the index also falls back to the scan. Keyword hits outside the nearest vectors are scored from their own stored vectors, so both paths rank the same.
+A vector is always written together with its bits: `saveVec` for a changed vector, the `INSERT` in `AddNode` for a new one. Write a vector any other way and it has no bits until the next start, when `fillBits` makes them. `bitIndex` in `vectors.go` holds the bits in one block, in id order, with each node's kind and status beside them, so a search reads RAM from one end to the other; `near` returns the closest nodes with exact similarities in either mode, and `Search` and `topVec` are built on it. Keyword hits outside the candidates are scored from their own vectors.
 
-Cypher from a model or from `GET /api/graph/query?q=` passes `checkCypher` (one statement, no writing or file-reading keywords) and then runs on a second connection inside a read-only transaction with a 15 second limit; at most 60 rows are returned as text, without vectors. Writes stay with `add_memory` and `update_memory` so that history and review status are kept.
-
-Versions are pinned in `build.sh` and `go.mod`: LadybugDB library 0.23.0 with Go binding v0.17.0. The vector add-on only exists for some library versions (0.20.0 and 0.23.0 at the time of writing), so check `extension.ladybugdb.com/v<version>/` before changing `VER`. To use another graph engine, implement `GraphIndex` in a new file behind its own build tag and set `openGraph`.
+SQL from a model or from `GET /api/graph/query?q=` passes `checkSQL` in `query.go` (one `SELECT`, no other database file, no table but `nodes` and `edges`) and then runs on a connection opened with `query_only`, with a 15 second limit; at most 60 rows are returned as text, and a vector is shown as a note of its size. Writes stay with `add_memory` and `update_memory` so that history and review status are kept.
 
 ### Known limits
 
 - One agent run at a time; further prompts queue.
 - A run interrupted by a restart is marked `interrupted` and is not resumed.
-- Without the graph index, vector search is a linear scan held in memory: fine for tens of thousands of nodes, not for millions. With it, tested to 6,000 memories in this code and 20,000 in a separate trial of the engine; a first build of a very large memory takes minutes.
-- The graph index build is tested on Windows only. The Linux and Mac parts of `build.sh` are written from the LadybugDB release layout and not yet run.
-- On Windows the build with the graph index is four files: the exe, `lbug_shared.dll` and the two OpenSSL DLLs it needs.
-- Kind and status of every node are still held in RAM (a few bytes each), and keyword search is SQLite FTS5.
+- Compact vector search is measured, not proven at scale: the scan was timed on a million made-up vectors, and its accuracy checked on a few hundred real ones. Past about ten million memories a scan of every row becomes slow, and the vectors would need to be grouped so that only part is scanned.
+- The mode (exact or compact) is chosen at start. A memory that grows past `exact_search_max` while running keeps the full vectors in RAM until the next start.
+- Kind, status and track record of every node are held in RAM in Go maps, which take more RAM per node than the bits do, and keyword search is SQLite FTS5.
 - The graph view draws the 500 most recently changed memories and the connections among them; the list and search reach all of them. The page fetches the graph only while it is on screen.
-- At each start the comparison with the graph index reads every node's signature and every connection into RAM for a moment.
-- Telegram albums arrive as separate messages, one run each.
 - Days in statistics are counted in UTC.
 - Sign-in has one user and one password; there are no accounts or roles.
 - Tests cover the newer parts (track record, kinds, rules, cut-off answers, mind-wire giving way, the sign-in lock); the rest has none yet.

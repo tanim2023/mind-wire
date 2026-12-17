@@ -14,26 +14,23 @@ import (
 	"unicode"
 )
 
-// Memory is the graph store: nodes + edges in SQLite. Vectors are searched through the graph index when the
-// exe has one (graph.go), and otherwise from a copy held in RAM.
+// Memory is the graph store: nodes + edges in SQLite, which is the only place anything is kept. What search
+// needs is read into RAM at start (vectors.go says how vectors are searched).
 type Memory struct {
 	app  *App
 	mu   sync.RWMutex
-	vecs map[int64][]float32 // every stored vector while vecsHeld; otherwise empty, and vectors are read from SQLite
+	vecs map[int64][]float32 // every stored vector while vecsHeld; otherwise empty
+	idx  bitIndex            // one bit per number of every stored vector
 	dead map[int64]bool      // superseded nodes and closed threads: kept, but left out of normal search so they cannot crowd out live ones
 	kind map[int64]string
 	trk  map[int64]track // what each memory has shown in use, for ranking
 
-	g      GraphIndex   // nil when there is none
-	gmu    sync.Mutex   // one writer to the index at a time
-	gready atomic.Bool  // the index agrees with SQLite and search may use it
-	inRAM  atomic.Bool  // vectors are kept in RAM and searched there even though there is an index (see graphStart)
-	gerr   atomic.Value // last problem with the index, as text
-
-	// vecsHeld says that vecs holds every stored vector. It is false whenever memory is too large to keep them in
-	// RAM (graph_search_min or more, with a graph index): then the index searches them, and while it is being built
-	// search reads them from SQLite, one row at a time.
+	// vecsHeld says that vecs holds every stored vector and search is exact. It is false when memory has
+	// exact_search_max memories or more: then the bits pick the candidates and only those are read in full.
 	vecsHeld atomic.Bool
+
+	roOnce sync.Once
+	ro     *sql.DB // a second, read-only connection for queries written by a model (query.go)
 }
 
 type Node struct {
@@ -41,6 +38,7 @@ type Node struct {
 	Kind      string
 	Title     string
 	Body      string
+	Summary   string // a sentence or two on what the body holds; shown in its place when the body is too long
 	Status    string
 	Meta      string // optional extra fields as JSON text
 	Review    string // mind-wire's status for this node: unchecked, pending, done
@@ -114,28 +112,35 @@ func dot(a, b []float32) float64 {
 	return s
 }
 
-// load reads what search needs about every node into RAM: kind and status always, the vectors only when
-// withVecs (no graph index, or memory small enough that search runs in RAM).
-func (m *Memory) load(withVecs bool) {
+// load reads what search needs about every node into RAM: kind, status and the bits of its vector always, the
+// full vectors only when there are fewer than exact_search_max memories.
+func (m *Memory) load() {
+	m.fillBits()
+	var count, words int
+	m.app.db.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&count)
+	// the size of the newest vector is the one searched; older vectors of another size wait to be made again
+	m.app.db.QueryRow(`SELECT length(ebits)/8 FROM nodes WHERE ebits IS NOT NULL ORDER BY id DESC LIMIT 1`).Scan(&words)
+	withVecs := count < m.app.conf().ExactSearchMax
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.dead, m.kind, m.vecs, m.trk = map[int64]bool{}, map[int64]string{}, map[int64][]float32{}, map[int64]track{}
+	m.idx = bitIndex{w: words}
 	m.vecsHeld.Store(withVecs)
 	col := "NULL"
 	if withVecs {
 		col = "embedding"
 	}
-	rows, err := m.app.db.Query(`SELECT id, ` + col + `, status, kind, helped, misled, updated_at FROM nodes`)
+	rows, err := m.app.db.Query(`SELECT id, ` + col + `, ebits, status, kind, helped, misled, updated_at FROM nodes ORDER BY id`)
 	if err != nil {
 		return
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id int64
-		var b []byte
+		var b, eb []byte
 		var status, kind, upd string
 		var t track
-		if rows.Scan(&id, &b, &status, &kind, &t.helped, &t.misled, &upd) != nil {
+		if rows.Scan(&id, &b, &eb, &status, &kind, &t.helped, &t.misled, &upd) != nil {
 			continue
 		}
 		t.updated = unixOf(upd)
@@ -146,17 +151,15 @@ func (m *Memory) load(withVecs bool) {
 		if status != "active" {
 			m.dead[id] = true
 		}
+		m.idx.set(id, kind, status != "active", blobToBits(eb))
 	}
 }
 
-// setVec records a node's new vector (already saved in SQLite) for search.
-func (m *Memory) setVec(id int64, vec []float32) {
-	if vec != nil && m.vecsHeld.Load() {
-		m.mu.Lock()
-		m.vecs[id] = vec
-		m.mu.Unlock()
+// close ends what Memory holds open beside the database itself.
+func (m *Memory) close() {
+	if m.ro != nil {
+		m.ro.Close()
 	}
-	m.mirror(id)
 }
 
 // vecOf returns a node's stored vector.
@@ -173,39 +176,12 @@ func (m *Memory) vecOf(id int64) []float32 {
 	return v
 }
 
-// eachVec calls fn for every stored vector: from RAM, or straight from SQLite when the vectors are not held in
-// RAM (while the graph index is being built, or if it fails in the middle of a search).
-func (m *Memory) eachVec(fn func(id int64, v []float32)) {
-	if m.vecsHeld.Load() {
-		m.mu.RLock()
-		defer m.mu.RUnlock()
-		for id, v := range m.vecs {
-			fn(id, v)
-		}
-		return
-	}
-	rows, err := m.app.db.Query(`SELECT id, embedding FROM nodes WHERE embedding IS NOT NULL`)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for rows.Next() {
-		var id int64
-		var b []byte
-		if rows.Scan(&id, &b) == nil {
-			fn(id, blobToVec(b))
-		}
-	}
-}
-
 func nodeText(kind, title, body string) string { return kind + ": " + title + "\n" + body }
 
 func (m *Memory) Get(id int64) (*Node, error) {
 	n := &Node{}
-	err := m.app.db.QueryRow(`SELECT id,kind,title,body,status,meta,review,version,created_by,updated_at,recalls,helped,misled FROM nodes WHERE id=?`, id).
-		Scan(&n.ID, &n.Kind, &n.Title, &n.Body, &n.Status, &n.Meta, &n.Review, &n.Version, &n.CreatedBy, &n.UpdatedAt, &n.Recalls, &n.Helped, &n.Misled)
+	err := m.app.db.QueryRow(`SELECT id,kind,title,body,summary,status,meta,review,version,created_by,updated_at,recalls,helped,misled FROM nodes WHERE id=?`, id).
+		Scan(&n.ID, &n.Kind, &n.Title, &n.Body, &n.Summary, &n.Status, &n.Meta, &n.Review, &n.Version, &n.CreatedBy, &n.UpdatedAt, &n.Recalls, &n.Helped, &n.Misled)
 	if err != nil {
 		return nil, fmt.Errorf("node #%d not found", id)
 	}
@@ -214,8 +190,18 @@ func (m *Memory) Get(id int64) (*Node, error) {
 
 // Add creates a node unless an equivalent one exists; then it returns the existing id.
 func (m *Memory) Add(ctx context.Context, kind, title, body, meta string, srcMsg int64, by string) (id int64, existed bool, err error) {
-	kind = normKind(kind)
-	title = strings.TrimSpace(title)
+	return m.AddNode(ctx, NewNode{Kind: kind, Title: title, Body: body, Meta: meta, SrcMsg: srcMsg, By: by})
+}
+
+// NewNode is a memory to be added. Summary is optional: mind-wire writes one later for a long body.
+type NewNode struct {
+	Kind, Title, Body, Summary, Meta, By string
+	SrcMsg                               int64
+}
+
+// AddNode is Add with every field, the summary included.
+func (m *Memory) AddNode(ctx context.Context, nn NewNode) (id int64, existed bool, err error) {
+	kind, title, body, summary, meta, srcMsg, by := normKind(nn.Kind), strings.TrimSpace(nn.Title), nn.Body, strings.TrimSpace(nn.Summary), nn.Meta, nn.SrcMsg, nn.By
 	if kind == "" {
 		kind = "fact"
 	}
@@ -233,12 +219,12 @@ func (m *Memory) Add(ctx context.Context, kind, title, body, meta string, srcMsg
 			}
 		}
 	}
-	var blob any
+	var blob, eb any
 	if embErr == nil {
-		blob = vecToBlob(vec)
+		blob, eb = vecToBlob(vec), bitsToBlob(vecBits(vec))
 	}
-	res, err := m.app.db.Exec(`INSERT INTO nodes(kind,title,body,meta,source_msg_id,created_by,review,embedding,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`, kind, title, body, meta, srcMsg, by, reviewFor(by), blob, now(), now())
+	res, err := m.app.db.Exec(`INSERT INTO nodes(kind,title,body,summary,meta,source_msg_id,created_by,review,embedding,ebits,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, kind, title, body, summary, meta, srcMsg, by, reviewFor(by), blob, eb, now(), now())
 	if err != nil {
 		return 0, false, err
 	}
@@ -260,7 +246,7 @@ func reviewFor(by string) string {
 }
 
 // NodeEdit holds the fields to change on a node; empty fields are left as they are.
-type NodeEdit struct{ Title, Body, Kind, Meta, Status string }
+type NodeEdit struct{ Title, Body, Summary, Kind, Meta, Status string }
 
 // Update changes a node and keeps the previous version in node_history. Nothing is ever deleted.
 func (m *Memory) Update(ctx context.Context, id int64, e NodeEdit, reason, by string) error {
@@ -275,6 +261,7 @@ func (m *Memory) Update(ctx context.Context, id int64, e NodeEdit, reason, by st
 		return old
 	}
 	nt, nb, ns, nm := pick(e.Title, n.Title), pick(e.Body, n.Body), pick(e.Status, n.Status), pick(e.Meta, n.Meta)
+	nsum := strings.TrimSpace(pick(e.Summary, n.Summary))
 	nk := pick(normKind(e.Kind), n.Kind)
 	if n.Kind == "working_state" {
 		nk = n.Kind
@@ -286,13 +273,13 @@ func (m *Memory) Update(ctx context.Context, id int64, e NodeEdit, reason, by st
 	case ns != "active" && ns != "superseded" && ns != "closed":
 		return fmt.Errorf("status must be 'active', 'superseded' or (for a thread) 'closed'")
 	}
-	if nt == n.Title && nb == n.Body && ns == n.Status && nk == n.Kind && nm == n.Meta {
+	if nt == n.Title && nb == n.Body && nsum == n.Summary && ns == n.Status && nk == n.Kind && nm == n.Meta {
 		return nil
 	}
-	m.app.db.Exec(`INSERT INTO node_history(node_id,version,title,body,status,reason,changed_by,changed_at) VALUES(?,?,?,?,?,?,?,?)`,
-		id, n.Version, n.Title, n.Body, n.Status, reason, by, now())
-	_, err = m.app.db.Exec(`UPDATE nodes SET title=?, body=?, status=?, kind=?, meta=?, version=version+1, review=?, updated_at=? WHERE id=?`,
-		nt, nb, ns, nk, nm, reviewFor(by), now(), id)
+	m.app.db.Exec(`INSERT INTO node_history(node_id,version,title,body,summary,status,reason,changed_by,changed_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+		id, n.Version, n.Title, n.Body, n.Summary, n.Status, reason, by, now())
+	_, err = m.app.db.Exec(`UPDATE nodes SET title=?, body=?, summary=?, status=?, kind=?, meta=?, version=version+1, review=?, updated_at=? WHERE id=?`,
+		nt, nb, nsum, ns, nk, nm, reviewFor(by), now(), id)
 	if err != nil {
 		return err
 	}
@@ -306,6 +293,7 @@ func (m *Memory) Update(ctx context.Context, id int64, e NodeEdit, reason, by st
 	} else {
 		m.dead[id] = true
 	}
+	m.idx.meta(id, nk, ns != "active")
 	m.mu.Unlock()
 	action := "updated"
 	if ns != n.Status {
@@ -319,12 +307,13 @@ func (m *Memory) Update(ctx context.Context, id int64, e NodeEdit, reason, by st
 	m.app.hub.publish(Event{"type": "node", "action": action, "id": id, "kind": n.Kind, "title": nt, "by": by})
 	if nt != n.Title || nb != n.Body || nk != n.Kind {
 		if vec, e := m.app.llm.EmbedOne(ctx, nodeText(nk, nt, nb)); e == nil {
-			m.app.db.Exec(`UPDATE nodes SET embedding=? WHERE id=?`, vecToBlob(vec), id)
-			m.setVec(id, vec)
-			return nil
+			m.saveVec(id, vec)
+		} else {
+			// The old vector describes the old text. Without one the memory is still found by its words, and
+			// backfill makes the new vector as soon as the embedding server answers again.
+			m.dropVec(id)
 		}
 	}
-	m.mirror(id)
 	return nil
 }
 
@@ -342,7 +331,6 @@ func (m *Memory) Link(src, dst int64, rel, by string) error {
 		}
 	}
 	_, err := m.app.db.Exec(`INSERT OR IGNORE INTO edges(src,dst,rel,created_by,created_at) VALUES(?,?,?,?,?)`, src, dst, rel, by, now())
-	m.mirrorEdge(src, dst, rel)
 	m.app.hub.publish(Event{"type": "edge", "src": src, "dst": dst, "rel": rel, "by": by})
 	return err
 }
@@ -357,7 +345,6 @@ func (m *Memory) Unlink(src, dst int64, rel string) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("no connection #%d -[%s]-> #%d", src, rel, dst)
 	}
-	m.mirrorEdge(src, dst, rel)
 	m.app.hub.publish(Event{"type": "edge", "src": src, "dst": dst, "rel": rel, "by": "removed"})
 	return nil
 }
@@ -376,26 +363,7 @@ type scored struct {
 
 // topVec returns the n nodes whose vectors are closest to vec, best first.
 func (m *Memory) topVec(vec []float32, n int, exclude int64, withDead bool) []scored {
-	if m.indexSearch() {
-		if got, err := m.g.Nearest(vec, n+1, GraphFilter{Dead: withDead}); err == nil {
-			out := got[:0]
-			for _, s := range got {
-				if s.id != exclude && len(out) < n {
-					out = append(out, s)
-				}
-			}
-			return out
-		} else {
-			m.graphFail("search", err)
-		}
-	}
-	var all []scored
-	m.eachVec(func(id int64, v []float32) {
-		if id != exclude && (withDead || !m.dead[id]) && m.kind[id] != "working_state" {
-			all = append(all, scored{id, dot(vec, v)})
-		}
-	})
-	sort.Slice(all, func(i, j int) bool { return all[i].sim > all[j].sim })
+	all := m.near(vec, n, func(kind string) bool { return kind != "working_state" }, withDead, exclude)
 	if len(all) > n {
 		all = all[:n]
 	}
@@ -447,7 +415,7 @@ type Find struct {
 // score turns a raw cosine similarity into the 0-100 match score the agent works with. Embedding models give
 // even unrelated text a fair similarity, so everything at or below the configured floor counts as 0.
 func (m *Memory) score(sim float64) float64 {
-	f := m.app.cfg.SimFloor
+	f := m.app.conf().SimFloor
 	return 100 * min(max((sim-f)/(1-f), 0), 1)
 }
 
@@ -457,10 +425,10 @@ func (m *Memory) Search(ctx context.Context, f Find) ([]Node, error) {
 	if f.K <= 0 {
 		f.K = 5
 	}
-	keep := func(id int64) bool {
-		k := m.kind[id]
-		return k != "working_state" && (f.Kind == "" || k == f.Kind) && !kindIn(f.NotKind, k) && (f.Dead || !m.dead[id])
+	pass := func(k string) bool {
+		return k != "working_state" && (f.Kind == "" || k == f.Kind) && !kindIn(f.NotKind, k)
 	}
+	keep := func(id int64) bool { return pass(m.kind[id]) && (f.Dead || !m.dead[id]) }
 	if f.Vec == nil && !f.KeywordOnly {
 		f.Vec, _ = m.app.llm.EmbedQuery(ctx, f.Query)
 	}
@@ -496,40 +464,24 @@ func (m *Memory) Search(ctx context.Context, f Find) ([]Node, error) {
 				hits = append(hits, h)
 			}
 		}
-		var near []scored
-		var err error = fmt.Errorf("no index")
-		if m.indexSearch() {
-			// the index gives the closest nodes; keyword hits outside them are scored from their own vectors,
-			// so the result is the same as scoring every node
-			if near, err = m.g.Nearest(f.Vec, max(f.K*4, 40), GraphFilter{Kind: f.Kind, NotKind: f.NotKind, Dead: f.Dead}); err != nil {
-				m.graphFail("search", err)
+		// The closest nodes by vector: all of them in exact mode, the candidates the bits picked in compact mode.
+		// Keyword hits that are not among them are scored from their own vectors, so a memory that holds the very
+		// words of the query is never missed because of the bits.
+		seen := map[int64]bool{}
+		for _, s := range m.near(f.Vec, f.K, pass, f.Dead, 0) {
+			seen[s.id] = true
+			add(s.id, s.sim)
+		}
+		m.mu.RLock()
+		var extra []int64
+		for _, id := range fts {
+			if !seen[id] && keep(id) {
+				extra = append(extra, id)
 			}
 		}
-		if err == nil {
-			seen := map[int64]bool{}
-			for _, s := range near {
-				seen[s.id] = true
-				add(s.id, s.sim)
-			}
-			m.mu.RLock()
-			var extra []int64
-			for _, id := range fts {
-				if !seen[id] && keep(id) {
-					extra = append(extra, id)
-				}
-			}
-			m.mu.RUnlock()
-			for _, id := range extra {
-				if v := m.vecOf(id); len(v) == len(f.Vec) {
-					add(id, dot(f.Vec, v))
-				}
-			}
-		} else {
-			m.eachVec(func(id int64, v []float32) {
-				if keep(id) {
-					add(id, dot(f.Vec, v))
-				}
-			})
+		m.mu.RUnlock()
+		for _, s := range m.sims(f.Vec, extra) {
+			add(s.id, s.sim)
 		}
 		// what a memory has shown in use moves it up or down; among equals the fresher one goes first
 		kept, nowU := hits[:0], time.Now().Unix()
@@ -629,7 +581,7 @@ func (m *Memory) Format(n Node, edges int, bodyMax int) string {
 		s += " (" + strings.ToUpper(n.Status) + ")"
 	}
 	if n.Body != "" {
-		s += "\n    " + strings.ReplaceAll(clip(n.Body, bodyMax), "\n", "\n    ")
+		s += "\n    " + strings.ReplaceAll(n.Brief(bodyMax), "\n", "\n    ")
 	}
 	if n.Meta != "" && n.Meta != "{}" {
 		s += "\n    meta: " + clip(n.Meta, 200)
@@ -651,8 +603,60 @@ func (m *Memory) Format(n Node, edges int, bodyMax int) string {
 	return s
 }
 
-// Traverse walks the graph breadth-first from the start nodes, both edge directions.
-func (m *Memory) Traverse(start []int64, depth int, rel string) string {
+// summaryAt is the body length from which a memory should have a summary: anything longer is cut somewhere the
+// model sees it in a list (threads at 400 characters, recalled memories at 500).
+const summaryAt = 400
+
+// Brief is the body as the model sees it in a list: whole when it fits in max characters, otherwise the summary
+// (or, until mind-wire has written one, the start of the body) and how to read all of it.
+func (n Node) Brief(max int) string {
+	r := []rune(n.Body)
+	if len(r) <= max {
+		return n.Body
+	}
+	lead := "summary: " + n.Summary
+	if n.Summary == "" || len([]rune(n.Summary)) > max {
+		lead = string(r[:max]) + "…"
+	}
+	if n.Kind == "skill" {
+		return lead + fmt.Sprintf("\n[this is part of the skill; all %d characters: search_memory node_ids=[%d] full=true. Read it whole before you follow it]", len(r), n.ID)
+	}
+	return lead + fmt.Sprintf("\n[full text %d characters: search_memory node_ids=[%d] full=true]", len(r), n.ID)
+}
+
+// Full gives one memory whole: its summary, meta, connections and the body a page at a time from character
+// `from`, with the call for the next page when there is more.
+func (m *Memory) Full(id int64, from int) string {
+	n, err := m.Get(id)
+	if err != nil {
+		return fmt.Sprintf("#%d not found", id)
+	}
+	head := *n
+	head.Body, head.Meta = "", ""
+	s := m.Format(head, 30, 0)
+	if n.Summary != "" {
+		s += "\n    summary: " + n.Summary
+	}
+	if n.Meta != "" && n.Meta != "{}" {
+		s += "\n    meta: " + n.Meta
+	}
+	r := []rune(n.Body)
+	from = min(max(from, 0), len(r))
+	to := min(from+mwPageMax, len(r))
+	s += "\n    full text:\n" + string(r[from:to])
+	if from > 0 || to < len(r) {
+		s += fmt.Sprintf("\n[characters %d to %d of %d", from, to, len(r))
+		if to < len(r) {
+			s += fmt.Sprintf("; next page: search_memory node_ids=[%d] full=true from=%d", id, to)
+		}
+		s += "]"
+	}
+	return s
+}
+
+// Traverse walks the graph breadth-first from the start nodes, both edge directions. It also gives the ids of
+// the nodes it showed, so the run can mark them as looked up.
+func (m *Memory) Traverse(start []int64, depth int, rel string) (string, []int64) {
 	if depth < 1 {
 		depth = 1
 	}
@@ -662,6 +666,7 @@ func (m *Memory) Traverse(start []int64, depth int, rel string) string {
 	seen := map[int64]bool{}
 	frontier := start
 	var sb strings.Builder
+	var shown []int64
 	count := 0
 	for d := 0; d <= depth && len(frontier) > 0 && count < 30; d++ {
 		var next []int64
@@ -676,6 +681,7 @@ func (m *Memory) Traverse(start []int64, depth int, rel string) string {
 				continue
 			}
 			count++
+			shown = append(shown, id)
 			fmt.Fprintf(&sb, "[hop %d] %s\n", d, m.Format(*n, 12, 600))
 			var rows *sql.Rows
 			if rel != "" {
@@ -700,9 +706,9 @@ func (m *Memory) Traverse(start []int64, depth int, rel string) string {
 		frontier = next
 	}
 	if count == 0 {
-		return "no nodes found"
+		return "no nodes found", nil
 	}
-	return sb.String()
+	return sb.String(), shown
 }
 
 // normKind writes a kind the one way it is stored: lower case, words joined by "_", at most 40 characters.

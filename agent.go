@@ -98,6 +98,7 @@ const systemPrompt = `You are a long-running personal AI agent for a single user
 
 MEMORY (your only continuity)
 - The memories and skills below were recalled automatically and may be incomplete. If the request depends on something you do not see, call search_memory (and search_history for the raw past chats) before answering. Never claim you don't know something without searching first.
+- A memory too long to show whole is shown by its summary, with a line saying how to read all of it (search_memory node_ids=[id] full=true). Read it whole when the task depends on its details. Search hits from search_history are snippets: read a message whole with message_id, or the conversation around it with around.
 - When you learn something durable (facts about the user, preferences, people, projects, decisions), store it with add_memory as small, specific, self-contained nodes joined by named connections. Use absolute dates. Do not store trivia or things already stored.
 - If a memory is outdated or wrong, fix it with update_memory (history is kept; nothing is deleted).
 - Memory is read and changed only through the memory tools, never through the database files with bash: a direct change skips the history and the search index. To review or tidy memory, start with search_memory audit=true and list=true, then read the ones that matter by node_ids.
@@ -140,7 +141,8 @@ const codingPrompt = `
 
 CODING MODE (on for this task)
 - You have a larger context, more turns and longer tool results than usual, so you can read whole source files and work through a longer change.
-- Skills make coding reliable. Before you start, search_memory with kind "skill" for ones that help with code, such as read_file (show part of a file with line numbers) or edit_file (replace one exact piece of text in a file). These two are only examples: look for, and make, any other helper the task calls for (searching code, running the tests, showing a diff, anything you find yourself doing by hand more than once). When a helper you need does not exist yet, make it: write a small script in the workspace, try it, and save it as a skill (name = the task, description = the exact command and the pitfalls) so that it is there next time.`
+- The mw command is built into your shell for working on files: mw read FILE [FROM TO] (with line numbers), mw search PATTERN [PATH], mw files [GLOB], mw edit FILE (SEARCH/REPLACE blocks on standard input) and mw write FILE. Run "mw help" once to see exactly how. Use it instead of sed, cat and heredocs: an edit that does not fit exactly one place is refused with the reason, and a file is never left half written.
+- Skills make coding reliable. Before you start, search_memory with kind "skill" for ones about this project or this kind of work (how its tests are run, how it is built, what went wrong before). When you find yourself doing something by hand more than once (running the tests, showing a diff), make a helper: write a small script in the workspace, try it, and save it as a skill (name = the task, description = the exact command and the pitfalls) so that it is there next time.`
 
 const codeCmd = "/code"
 
@@ -156,23 +158,23 @@ func codingPrefix(prompt string) (string, bool) {
 // The bounds of a task: the usual ones, or the wider ones of coding mode (never narrower than the usual).
 func (a *App) contextTokens(r *Run) int {
 	if r.Coding {
-		return max(a.cfg.ContextTokens, a.cfg.CodingContextTokens)
+		return max(a.conf().ContextTokens, a.conf().CodingContextTokens)
 	}
-	return a.cfg.ContextTokens
+	return a.conf().ContextTokens
 }
 
 func (a *App) tokenBudget(r *Run) int {
-	if r.Coding && a.cfg.RunTokenBudget > 0 {
-		return max(a.cfg.RunTokenBudget, a.cfg.CodingTokenBudget)
+	if r.Coding && a.conf().RunTokenBudget > 0 {
+		return max(a.conf().RunTokenBudget, a.conf().CodingTokenBudget)
 	}
-	return a.cfg.RunTokenBudget
+	return a.conf().RunTokenBudget
 }
 
 func (a *App) maxSteps(r *Run) int {
 	if r.Coding {
-		return max(a.cfg.MaxSteps, a.cfg.CodingMaxSteps)
+		return max(a.conf().MaxSteps, a.conf().CodingMaxSteps)
 	}
-	return a.cfg.MaxSteps
+	return a.conf().MaxSteps
 }
 
 // telegramStyle is added to the system prompt for messages that come from Telegram.
@@ -240,14 +242,25 @@ func (a *App) startRun(channel, prompt, by string, atts ...int64) *Run {
 }
 
 func (a *App) saveRunStats(r *Run) {
-	mem := ""
-	if len(r.Mem) > 0 {
-		b, _ := json.Marshal(r.Mem)
-		mem = string(b)
-	}
+	mem := r.memJSON()
 	a.db.Exec(`UPDATE runs SET llm_calls=?, prompt_tokens=?, completion_tokens=?, context_tokens=?, tool_calls=?, tool_errors=?,
 		ctx_nodes=?, ctx_tools=?, mem_writes=?, mem_nodes=?, cost=?, cached_tokens=?, duration_ms=? WHERE id=?`, r.LLMCalls, r.PromptTok, r.CompTok, r.CtxTok,
 		r.ToolCalls, r.ToolErrs, r.CtxNodeN, r.CtxTools, r.MemWrites, mem, r.cost(), r.CachedTok, time.Since(r.start).Milliseconds(), r.ID)
+}
+
+// memJSON is what the run did with each memory it touched, as stored in runs.mem_nodes.
+func (r *Run) memJSON() string {
+	if len(r.Mem) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(r.Mem)
+	return string(b)
+}
+
+// saveRunMem stores what the run did with memory so far. It runs before each tool_end event, because the page
+// reloads the run's memory picture on that event: saved later, a memory just looked up would be missing from it.
+func (a *App) saveRunMem(r *Run) {
+	a.db.Exec(`UPDATE runs SET mem_nodes=? WHERE id=?`, r.memJSON(), r.ID)
 }
 
 // emitUsage tells the pages what the run has used so far, so that tokens and cost move while the agent works.
@@ -466,7 +479,7 @@ func (a *App) buildContext(ctx context.Context, r *Run, prompt string) []Msg {
 		sb.WriteString("\n\nUSER'S STANDING INSTRUCTIONS\n" + extra)
 	}
 	fmt.Fprintf(&sb, "\n\nENVIRONMENT\n- Now: %s\n- OS: %s, shell: %s\n- Workspace (the shell starts here): %s\n- Temporary files go in .tmp/ inside the workspace, never /tmp\n- Channel: %s",
-		time.Now().Format("Monday 2006-01-02 15:04 MST"), runtime.GOOS, a.shellName(), a.cfg.Workspace, r.Channel)
+		time.Now().Format("Monday 2006-01-02 15:04 MST"), runtime.GOOS, a.shellName(), a.conf().Workspace, r.Channel)
 	sb.WriteString(a.termNote())
 	if r.Channel == "telegram" {
 		sb.WriteString(telegramStyle)
@@ -504,24 +517,30 @@ func (a *App) buildContext(ctx context.Context, r *Run, prompt string) []Msg {
 	slow := time.AfterFunc(8*time.Second, func() {
 		r.emit(a, Event{"type": "status", "text": "Waiting for the embedding model (it may be loading)…"})
 	})
-	v1, err := a.llm.EmbedQuery(ectx, prompt)
-	if err != nil {
-		log.Printf("embedding failed, recall uses keywords only: %v", err)
-	}
+	// the two are asked for at the same time, so a follow-up waits for one answer from the server, not two
 	var v2 []float32
-	if v1 != nil && len(hist) > 0 {
+	both := make(chan struct{})
+	if len(hist) > 0 {
 		q := prompt
 		for _, h := range hist {
 			q += "\n" + clip(h.Content, 600)
 		}
-		v2, _ = a.llm.EmbedQuery(ectx, q)
+		go func() { v2, _ = a.llm.EmbedQuery(ectx, q); close(both) }()
+	} else {
+		close(both)
+	}
+	v1, err := a.llm.EmbedQuery(ectx, prompt)
+	<-both
+	if err != nil {
+		log.Printf("embedding failed, recall uses keywords only: %v", err)
+		v2 = nil
 	}
 	if slow.Stop(); err != nil && ctx.Err() == nil {
 		r.emit(a, Event{"type": "status", "text": "Memory search by meaning did not answer: using keywords"})
 	} else {
 		r.emit(a, Event{"type": "status", "text": ""})
 	}
-	top, bar := a.cfg.RecallTop, float64(a.cfg.RecallMinScore)
+	top, bar := a.conf().RecallTop, float64(a.conf().RecallMinScore)
 	// One search over the whole of memory, whatever the kind: rules, threads, skills, facts and the kinds the agent
 	// made up are all memories and come only when they match. The prompt's matches first, then those of the
 	// prompt with the last exchange. At most `top` of one kind, so one kind cannot crowd out the others.
@@ -570,7 +589,7 @@ func (a *App) buildContext(ctx context.Context, r *Run, prompt string) []Msg {
 		for _, n := range rules {
 			r.rulesShown[n.ID] = true
 			s := fmt.Sprintf("\n- #%d %v", n.ID, n.Title)
-			if b := oneLine(n.Body, 300); b != "" {
+			if b := oneLine(n.Brief(300), 300+len(n.Summary)+120); b != "" {
 				s += ": " + b
 			}
 			sb.WriteString(s)
@@ -637,7 +656,7 @@ func (a *App) rulesForAction(ctx context.Context, r *Run, args string) string {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	res, _ := a.mem.Search(ctx, Find{Query: clip(cmd, 1500), Kind: "rule", K: 3, Min: float64(a.cfg.RecallMinScore + actionRuleExtra)})
+	res, _ := a.mem.Search(ctx, Find{Query: clip(cmd, 1500), Kind: "rule", K: 3, Min: float64(a.conf().RecallMinScore + actionRuleExtra)})
 	var sb strings.Builder
 	var ids []int64
 	for _, n := range res {
@@ -669,7 +688,7 @@ const actionRuleExtra = 10
 // lastExchanges returns the most recent exchange(s) on this channel: the user's message and the agent's answer,
 // with a short note of what the agent did to produce it. A reminder wakes up without any chat history.
 func (a *App) lastExchanges(r *Run) []Msg {
-	if r.Channel == "schedule" || a.cfg.HistoryExchanges <= 0 {
+	if r.Channel == "schedule" || a.conf().HistoryExchanges <= 0 {
 		return nil
 	}
 	fresh, _ := strconv.ParseInt(a.setting("fresh_"+r.Channel, "0"), 10, 64) // a new conversation was started after this message
@@ -680,7 +699,7 @@ func (a *App) lastExchanges(r *Run) []Msg {
 	}
 	hist := a.q(`SELECT role, content, run_id FROM (SELECT id, role, content, run_id FROM messages
 		WHERE channel IN (?,?) AND run_id<? AND id>? AND (role='user' OR is_final=1) AND run_id IN (SELECT id FROM runs WHERE channel IN (?,?) AND id<? ORDER BY id DESC LIMIT ?)
-		ORDER BY id DESC LIMIT ?) ORDER BY id`, r.Channel, also, r.ID, fresh, r.Channel, also, r.ID, a.cfg.HistoryExchanges, 6*a.cfg.HistoryExchanges)
+		ORDER BY id DESC LIMIT ?) ORDER BY id`, r.Channel, also, r.ID, fresh, r.Channel, also, r.ID, a.conf().HistoryExchanges, 6*a.conf().HistoryExchanges)
 	for len(hist) > 0 && hist[0]["role"] != "user" {
 		hist = hist[1:]
 	}
@@ -918,6 +937,7 @@ func (a *App) loop(r *Run, msgs []Msg, allowed []string, maxSteps int) (string, 
 			if ruleCh != nil {
 				out = <-ruleCh + out // in front, so cutting a long result cannot drop it
 			}
+			a.saveRunMem(r)
 			r.emit(a, Event{"type": "tool_end", "name": eff, "label": label, "ok": ok, "ms": time.Since(t0).Milliseconds(),
 				"args": clip(tc.Function.Arguments, 160), "preview": clip(out, 200)})
 			r.ToolCalls++
@@ -1000,7 +1020,7 @@ func fileHint(file string) string {
 func (a *App) saveResult(r *Run, out string) string {
 	r.seq++
 	rel := fmt.Sprintf(".tmp/runs/%d/%d.txt", r.ID, r.seq)
-	p := filepath.Join(a.cfg.Workspace, filepath.FromSlash(rel))
+	p := filepath.Join(a.conf().Workspace, filepath.FromSlash(rel))
 	if os.MkdirAll(filepath.Dir(p), 0o755) != nil || os.WriteFile(p, []byte(out), 0o644) != nil {
 		return ""
 	}

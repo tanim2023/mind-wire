@@ -45,21 +45,22 @@ func newTestApp(t *testing.T, chat http.HandlerFunc) *App {
 	dir := t.TempDir()
 	cfg := &Config{BaseURL: srv.URL, ChatModel: "chat", EmbedModel: "embed", EmbedDims: 64, Listen: "127.0.0.1:0",
 		DataDir: dir, Workspace: dir, MaxSteps: 6, ContextTokens: 24000, RunTokenBudget: 200000,
-		RecallMinScore: 50, RecallTop: 5, SimFloor: 0.15, HistoryExchanges: 1}
+		RecallMinScore: 50, RecallTop: 5, SimFloor: 0.15, HistoryExchanges: 1, ExactSearchMax: 20000}
 	db := openDB(filepath.Join(dir, "agent.db"))
 	if _, err := db.Exec(mediaSchema); err != nil {
 		t.Fatal(err)
 	}
-	app := &App{cfg: cfg, db: db, mwSignal: make(chan struct{}, 1), hub: newHub(), localKey: "test"}
+	app := &App{base: cfg, cfgBase: dir, cfgPath: filepath.Join(dir, "config.json"), db: db, mwSignal: make(chan struct{}, 1), hub: newHub(), localKey: "test"}
+	app.cfgp.Store(cfg)
 	app.llm = &LLM{app: app}
 	app.mem = &Memory{app: app, vecs: map[int64][]float32{}}
-	app.mem.graphStart()
+	app.mem.load()
 	app.initTools()
 	app.kinds()
 	t.Cleanup(func() {
 		srv.CloseClientConnections()
 		srv.Close()
-		app.mem.graphClose()
+		app.mem.close()
 		db.Close()
 	})
 	return app
@@ -542,7 +543,7 @@ func TestCodingMode(t *testing.T) {
 		mu.Unlock()
 		stream(w, true, "done")
 	})
-	a.cfg.CodingContextTokens, a.cfg.CodingMaxSteps, a.cfg.CodingTokenBudget = 100000, 50, 900000
+	a.conf().CodingContextTokens, a.conf().CodingMaxSteps, a.conf().CodingTokenBudget = 100000, 50, 900000
 	if _, _, err := a.Handle("web", "/code rename the helper"); err != nil {
 		t.Fatal(err)
 	}
@@ -607,5 +608,175 @@ func TestWalkFollowsOneRelation(t *testing.T) {
 	}
 	if out := walk(""); !strings.Contains(out, "[hop 1] #"+fmt.Sprint(shop)) || !strings.Contains(out, "[hop 1] #"+fmt.Sprint(city)) {
 		t.Errorf("no relation should reach both:\n%s", out)
+	}
+}
+
+func TestLongMemoryShowsSummaryAndReadsWhole(t *testing.T) {
+	a := newTestApp(t, nil)
+	ctx := context.Background()
+	long := strings.Repeat("The boiler needs a yearly service in October. ", 40) + "END-OF-NOTES"
+	id, _, err := a.mem.AddNode(ctx, NewNode{Kind: "fact", Title: "Boiler maintenance notes", Body: long, Summary: "When and how the boiler is serviced.", By: "agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := a.mem.Get(id)
+	brief := a.mem.Format(*n, 0, 500)
+	if !strings.Contains(brief, "summary: When and how the boiler is serviced.") || strings.Contains(brief, "END-OF-NOTES") ||
+		!strings.Contains(brief, fmt.Sprintf("search_memory node_ids=[%d] full=true", id)) {
+		t.Errorf("a long memory in a list should show its summary and how to read it:\n%s", brief)
+	}
+	short, _, _ := a.mem.Add(ctx, "fact", "The boiler is in the basement", "Next to the washing machine.", "", 0, "agent")
+	sn, _ := a.mem.Get(short)
+	if got := a.mem.Format(*sn, 0, 500); !strings.Contains(got, "Next to the washing machine.") || strings.Contains(got, "full=true") {
+		t.Errorf("a short memory should be shown whole:\n%s", got)
+	}
+
+	r := a.startRun("web", "boiler", "agent")
+	search := a.tools["search_memory"].Fn
+	out, err := search(ctx, a, r, map[string]any{"node_ids": []any{float64(id)}, "full": true})
+	if err != nil || !strings.Contains(out, "END-OF-NOTES") || !strings.Contains(out, "summary: When and how") {
+		t.Errorf("full=true should give the whole memory: %v\n%s", err, out)
+	}
+
+	// a body longer than one page comes in pages
+	huge := strings.Repeat("x", mwPageMax) + "SECOND-PAGE"
+	if err := a.mem.Update(ctx, id, NodeEdit{Body: huge}, "longer notes", "agent"); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := search(ctx, a, r, map[string]any{"node_ids": []any{float64(id)}, "full": true})
+	next := fmt.Sprintf("full=true from=%d", mwPageMax)
+	if strings.Contains(first, "SECOND-PAGE") || !strings.Contains(first, next) {
+		t.Errorf("the first page should end with the call for the next one (%s):\n%s", next, first[len(first)-200:])
+	}
+	second, _ := search(ctx, a, r, map[string]any{"node_ids": []any{float64(id)}, "full": true, "from": float64(mwPageMax)})
+	if !strings.Contains(second, "SECOND-PAGE") {
+		t.Errorf("the second page should hold the rest:\n%s", second)
+	}
+
+	// the summary is changed like any field and its old version is kept
+	if err := a.mem.Update(ctx, id, NodeEdit{Summary: "Boiler service notes, by year."}, "clearer", "mindwire"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := a.mem.Get(id); n.Summary != "Boiler service notes, by year." || n.Body != huge {
+		t.Errorf("summary-only update: summary %q, body kept %v", n.Summary, n.Body == huge)
+	}
+	var old string
+	a.db.QueryRow(`SELECT summary FROM node_history WHERE node_id=? ORDER BY version DESC LIMIT 1`, id).Scan(&old)
+	if old != "When and how the boiler is serviced." {
+		t.Errorf("history should keep the old summary, has %q", old)
+	}
+
+	// without a summary yet: the start of the body, and for a skill, a warning to read it whole first
+	sk, _, _ := a.mem.Add(ctx, "skill", "Bleed the radiators", strings.Repeat("Turn the key a quarter turn. ", 40), "", 0, "agent")
+	skn, _ := a.mem.Get(sk)
+	if got := a.mem.Format(*skn, 0, 700); !strings.Contains(got, "Turn the key") || !strings.Contains(got, "Read it whole before you follow it") {
+		t.Errorf("a long skill without a summary should show its start and say to read it whole:\n%s", got)
+	}
+}
+
+func TestHistoryPagesAndAround(t *testing.T) {
+	a := newTestApp(t, nil)
+	ctx := context.Background()
+	add := func(channel, role, content string) int64 {
+		res, err := a.db.Exec(`INSERT INTO messages(run_id, channel, role, content, created_at) VALUES(0,?,?,?,?)`, channel, role, content, now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+	add("web", "user", "what is the wifi password")
+	add("web", "assistant", "It is on the router sticker.")
+	add("mindwire", "assistant", "MIND-WIRE NOTE")
+	hit := add("web", "user", "and the guest network?")
+	long := add("web", "assistant", strings.Repeat("y", mwPageMax)+"TAIL")
+	add("web", "user", "thanks")
+
+	r := a.startRun("web", "history", "agent")
+	hist := a.tools["search_history"].Fn
+	out, err := hist(ctx, a, r, map[string]any{"around": float64(hit), "limit": float64(2)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := []string{"wifi password", "router sticker", "→ msg " + fmt.Sprint(hit), "search_history message_id=" + fmt.Sprint(long), "thanks"}
+	at := 0
+	for _, want := range order {
+		i := strings.Index(out[at:], want)
+		if i < 0 {
+			t.Fatalf("around should show %q after the earlier lines, in order:\n%s", want, out)
+		}
+		at += i
+	}
+	if strings.Contains(out, "MIND-WIRE NOTE") {
+		t.Errorf("around should leave out mind-wire's messages:\n%s", out)
+	}
+
+	page, _ := hist(ctx, a, r, map[string]any{"message_id": float64(long)})
+	next := fmt.Sprintf("search_history message_id=%d from=%d", long, mwPageMax)
+	if strings.Contains(page, "TAIL") || !strings.Contains(page, next) {
+		t.Errorf("a long message should come in pages, ending with %q", next)
+	}
+	if rest, _ := hist(ctx, a, r, map[string]any{"message_id": float64(long), "from": float64(mwPageMax)}); !strings.Contains(rest, "TAIL") {
+		t.Errorf("the next page should hold the rest:\n%s", rest)
+	}
+}
+
+// streamCalls writes a streamed answer that calls tools: each pair is a tool name and its JSON arguments.
+func streamCalls(w http.ResponseWriter, pairs ...string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	for i := 0; i+1 < len(pairs); i += 2 {
+		tc := map[string]any{"index": i / 2, "id": fmt.Sprintf("call_%d", i/2), "type": "function",
+			"function": map[string]any{"name": pairs[i], "arguments": pairs[i+1]}}
+		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{tc}}}}})
+		fmt.Fprintf(w, "data: %s\n\n", b)
+	}
+	fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+}
+
+// The memory panel reloads on each tool_end, while the step's other tools may still be running: what a tool
+// looked up must already be saved by then, graph walks included.
+func TestLookupsShowWhileTheRunGoesOn(t *testing.T) {
+	waiting, release := make(chan struct{}), make(chan struct{})
+	saved := agentTools
+	agentTools = append(append([]string{}, agentTools...), "slow_step")
+	t.Cleanup(func() { agentTools = saved })
+
+	var a *App
+	var walkFrom int64
+	var calls atomic.Int32
+	a = newTestApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			streamCalls(w, "search_memory", fmt.Sprintf(`{"node_ids":[%d],"depth":1}`, walkFrom), "slow_step", `{}`)
+			return
+		}
+		stream(w, true, "done")
+	})
+	a.reg("slow_step", "test: a tool that takes a while", `{"type":"object","properties":{}}`,
+		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
+			close(waiting)
+			<-release
+			return "ok", nil
+		})
+	ctx := context.Background()
+	garden, _, _ := a.mem.Add(ctx, "project", "Garden pond project", "Digging a small pond behind the shed.", "", 0, "agent")
+	pump, _, _ := a.mem.Add(ctx, "fact", "Solar pump model", "The pond uses a 20 watt solar pump.", "", 0, "agent")
+	a.mem.Link(garden, pump, "uses", "agent")
+	walkFrom = garden
+
+	run := a.startRun("web", "Garden pond project", "agent")
+	done := make(chan struct{})
+	go func() { a.execRun(run, "Garden pond project"); close(done) }()
+	<-waiting // the walk has ended and sent tool_end; the step's second tool is still running
+	how := map[int64]map[string]any{}
+	for _, n := range a.runMemory(run.ID)["nodes"].([]map[string]any) {
+		how[n["id"].(int64)] = n
+	}
+	close(release)
+	<-done
+	if n := how[pump]; n == nil || n["how"] != "found" {
+		t.Errorf("a node reached by a graph walk should show as looked up while the run goes on, got %v", n)
+	}
+	if n := how[garden]; n == nil || (n["how"] == "recalled") != (n["looked"] == true) {
+		t.Errorf("the start of the walk should be looked up, or in the context with the looked-up ring, got %v", n)
 	}
 }

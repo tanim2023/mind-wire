@@ -119,7 +119,7 @@ func (a *App) saveSetup(s Setup) {
 
 // firstSetup makes one provider from the connection values this installation started with.
 func (a *App) firstSetup() Setup {
-	c := a.cfg
+	c := a.conf()
 	get := func(key, def string) string { return a.setting(key, def) }
 	dims, err := strconv.Atoi(get("embed_dims", ""))
 	if err != nil {
@@ -168,13 +168,28 @@ func (a *App) use(role string) Use {
 		return Use{}
 	}
 	u := Use{Conn: Conn{BaseURL: p.BaseURL, APIKey: p.APIKey}, Model: m.ID, Def: m, Name: p.Name, OK: true}
-	if has(m.Efforts, ch.Effort) {
+	if has(effortsFor(m), ch.Effort) {
 		u.Effort = ch.Effort
 	}
 	if typ == "embedding" {
 		u.Conn.EmbedModel, u.Conn.EmbedDims, u.Conn.QueryPrefix = m.ID, m.Dims, m.Prefix
 	}
 	return u
+}
+
+// defaultEfforts are the thinking levels offered for a chat model that has none marked in Settings, so a level
+// can always be chosen. A server that does not accept the chosen one is asked again without it (chatStream).
+var defaultEfforts = []string{"low", "medium", "high"}
+
+// effortsFor gives the thinking levels that can be chosen for a model: the ones marked on it, or the usual three.
+func effortsFor(m ModelDef) []string {
+	if m.Type != "chat" {
+		return []string{}
+	}
+	if len(m.Efforts) > 0 {
+		return m.Efforts
+	}
+	return defaultEfforts
 }
 
 // conn is where embeddings are made.
@@ -321,7 +336,7 @@ func (a *App) generateImage(ctx context.Context, prompt, size, name string) (str
 	if name == "" {
 		name = "image-" + time.Now().Format("150405")
 	}
-	dir := filepath.Join(a.cfg.Workspace, "outbox")
+	dir := filepath.Join(a.conf().Workspace, "outbox")
 	os.MkdirAll(dir, 0o755)
 	if err := os.WriteFile(filepath.Join(dir, name+ext), img, 0o644); err != nil {
 		return "", err
@@ -365,7 +380,7 @@ func (a *App) setupView() map[string]any {
 		inputs = []string{}
 	}
 	return map[string]any{"providers": provs, "agent": s.Agent, "mindwire": s.Mindwire, "embedding": s.Embedding, "image": s.Image, "stt": s.STT, "tts": s.TTS,
-		"agent_inputs": inputs, "agent_efforts": u.Def.Efforts, "reembed": a.reembedInfo()}
+		"agent_inputs": inputs, "agent_efforts": effortsFor(u.Def), "default_efforts": defaultEfforts, "reembed": a.reembedInfo()}
 }
 
 // applySetup checks a setup sent by the page and saves it. A changed embedding model is tried first, and every

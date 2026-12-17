@@ -8,15 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
-type LLM struct{ app *App }
+type LLM struct {
+	app      *App
+	noEffort sync.Map // models whose server refused a thinking level, by address and model
+}
 
 // Conn is where and how to reach the model server. Values saved in the web UI override config.json.
 type Conn struct {
@@ -151,11 +156,15 @@ func (l *LLM) chatStream(ctx context.Context, u Use, msgs []Msg, tools []json.Ra
 	if len(tools) > 0 {
 		body["tools"] = tools
 	}
-	if u.Effort != "" {
+	c := u.Conn
+	// The thinking level is sent unless this model's server has refused one before. A level can be chosen for
+	// any model, so a server that does not know it must not make the task fail: the request is then sent once
+	// more without it, and the level is left out for that model until the next start.
+	noEffort, dropped := c.BaseURL+"|"+u.Model, false
+	if _, refused := l.noEffort.Load(noEffort); u.Effort != "" && !refused {
 		body["reasoning_effort"] = u.Effort
 	}
 	b, _ := json.Marshal(body)
-	c := u.Conn
 	t0 := time.Now()
 	var resp *http.Response
 	var lastErr error
@@ -183,9 +192,20 @@ func (l *LLM) chatStream(ctx context.Context, u Use, msgs []Msg, tools []json.Ra
 			if r.StatusCode >= 500 || r.StatusCode == 429 {
 				continue
 			}
+			if _, sent := body["reasoning_effort"]; sent && (r.StatusCode == 400 || r.StatusCode == 422) {
+				delete(body, "reasoning_effort")
+				b, _ = json.Marshal(body)
+				dropped = true
+				attempt-- // this try does not count
+				continue
+			}
 			return nil, lastErr
 		}
 		resp = r
+	}
+	if dropped && resp != nil {
+		l.noEffort.Store(noEffort, true)
+		log.Printf("%s refused the thinking level %q and answered without it: the level is left out for this model until the next start. Choose another level, or mark the levels the model supports in Settings, APIs", u.Model, u.Effort)
 	}
 	if resp == nil {
 		return nil, lastErr

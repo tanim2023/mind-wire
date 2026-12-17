@@ -44,7 +44,7 @@ class MindGraph {
   setData(nodes, edges) {
     // A reload that changes nothing (the side graph is fetched again after every tool call) must not set the
     // picture moving: that would pull the nodes away from the pointer and undo the user's zoom.
-    const sig = nodes.map(n => n.id + ':' + (n.how || '') + ':' + n.status + ':' + n.title).join('|') + '#' + edges.map(e => e.src + '>' + e.dst + ':' + e.rel).join('|');
+    const sig = nodes.map(n => n.id + ':' + (n.how || '') + (n.looked ? '+' : '') + ':' + n.status + ':' + n.title).join('|') + '#' + edges.map(e => e.src + '>' + e.dst + ':' + e.rel).join('|');
     if (sig === this.sig) {
       for (const n of nodes) { const o = this.byId.get(n.id); if (o) Object.assign(o, n, {deg: o.deg, r: o.r}); }
       return;
@@ -198,6 +198,7 @@ class MindGraph {
       g.beginPath(); g.arc(x, y, r, 0, 6.283);
       if (!col) { g.strokeStyle = c.base; g.lineWidth = 1.5; g.stroke(); }
       else { g.fillStyle = col; g.fill(); }
+      if (n.looked) { g.beginPath(); g.arc(x, y, r + 3, 0, 6.283); g.strokeStyle = c.found; g.lineWidth = 2; g.stroke(); }  // in the context, and looked up again
       if (this.lit.has(n.id)) { g.beginPath(); g.arc(x, y, r + 4, 0, 6.283); g.strokeStyle = c.text; g.lineWidth = 2; g.stroke(); }
       if (n === f || (this.match && this.match.has(n.id))) { g.beginPath(); g.arc(x, y, r + 5, 0, 6.283); g.strokeStyle = c.accent; g.lineWidth = 1.5; g.setLineDash([3, 3]); g.stroke(); g.setLineDash([]); }
     }

@@ -88,6 +88,11 @@ func openDB(path string) *sql.DB {
 	db.Exec(`ALTER TABLE nodes ADD COLUMN last_recalled TEXT DEFAULT ''`)
 	db.Exec(`ALTER TABLE nodes ADD COLUMN helped INTEGER DEFAULT 0`)
 	db.Exec(`ALTER TABLE nodes ADD COLUMN misled INTEGER DEFAULT 0`)
+	// a short description, shown in place of a body too long to show whole; the body is then read on demand
+	db.Exec(`ALTER TABLE nodes ADD COLUMN summary TEXT DEFAULT ''`)
+	db.Exec(`ALTER TABLE node_history ADD COLUMN summary TEXT DEFAULT ''`)
+	// one bit per number of the embedding, for vector search over a large memory (vectors.go)
+	db.Exec(`ALTER TABLE nodes ADD COLUMN ebits BLOB`)
 	// conversations were not recorded at first: the newest start of each channel is known from its setting
 	db.Exec(`INSERT INTO conversations(channel, after_msg, at)
 		SELECT substr(key, 7), CAST(value AS INTEGER), COALESCE((SELECT created_at FROM messages WHERE id=CAST(value AS INTEGER)), '')

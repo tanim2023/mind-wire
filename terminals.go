@@ -192,7 +192,7 @@ func toolBash(ctx context.Context, a *App, r *Run, args map[string]any) (string,
 	}
 	defer a.termClose(t)
 	to := time.Duration(min(max(iArg(args, "timeout_seconds", 120), 1), 1800)) * time.Second
-	out, err := runCmd(tctx, to, a.cfg.Workspace, "", sh, "-c", cmd)
+	out, err := runCmd(tctx, to, a.conf().Workspace, "", sh, "-c", cmd)
 	if t.stopped.Load() && ctx.Err() == nil {
 		err = fmt.Errorf("the user stopped this command from the page")
 	}
@@ -216,7 +216,7 @@ func (a *App) runBackground(ctx context.Context, r *Run, name, command, sh strin
 		a.termClose(t)
 		return "", err
 	}
-	p := filepath.Join(a.cfg.Workspace, filepath.FromSlash(t.Log))
+	p := filepath.Join(a.conf().Workspace, filepath.FromSlash(t.Log))
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return fail(err)
 	}
@@ -225,8 +225,8 @@ func (a *App) runBackground(ctx context.Context, r *Run, name, command, sh strin
 		return fail(err)
 	}
 	c := exec.CommandContext(bctx, sh, "-c", command)
-	c.Dir = a.cfg.Workspace
-	c.Env = append(os.Environ(), cmdEnv...)
+	c.Dir = a.conf().Workspace
+	c.Env = append(os.Environ(), cmdEnv()...)
 	c.WaitDelay = 3 * time.Second
 	killTree(c)
 	c.Stdout, c.Stderr = f, f
@@ -271,7 +271,7 @@ func (a *App) logTail(t *Terminal) string {
 	if t.Log == "" {
 		return ""
 	}
-	b, _ := os.ReadFile(filepath.Join(a.cfg.Workspace, filepath.FromSlash(t.Log)))
+	b, _ := os.ReadFile(filepath.Join(a.conf().Workspace, filepath.FromSlash(t.Log)))
 	s := strings.TrimSpace(strings.ToValidUTF8(string(b), "?"))
 	if s == "" {
 		return " No output yet."

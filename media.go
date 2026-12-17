@@ -61,7 +61,7 @@ var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 // saveUpload stores an incoming file under workspace/uploads so the agent's tools can work on it.
 func (a *App) saveUpload(name, givenMime string, src io.Reader) (*Attachment, error) {
-	dir := filepath.Join(a.cfg.Workspace, "uploads")
+	dir := filepath.Join(a.conf().Workspace, "uploads")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -111,7 +111,7 @@ func (a *App) files(runID int64, dir string) []Attachment {
 }
 
 func (a *App) relPath(p string) string {
-	if rel, err := filepath.Rel(a.cfg.Workspace, p); err == nil && !strings.HasPrefix(rel, "..") {
+	if rel, err := filepath.Rel(a.conf().Workspace, p); err == nil && !strings.HasPrefix(rel, "..") {
 		return filepath.ToSlash(rel)
 	}
 	return filepath.ToSlash(p)
@@ -184,7 +184,7 @@ print("<<<T>>>" + json.dumps({"language": info.language, "text": text}) + "<<<E>
 
 // writeTranscribeScript keeps the speech-to-text script in the data folder, where the agent's own skill finds it too.
 func (a *App) writeTranscribeScript() (string, error) {
-	script := filepath.Join(a.cfg.DataDir, "transcribe.py")
+	script := filepath.Join(a.conf().DataDir, "transcribe.py")
 	if old, _ := os.ReadFile(script); string(old) != transcribeScript {
 		if err := os.WriteFile(script, []byte(transcribeScript), 0o644); err != nil {
 			return "", err
@@ -207,8 +207,8 @@ func (a *App) transcribe(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	in, _ := json.Marshal(map[string]any{"path": path, "model": a.cfg.WhisperModel})
-	out, err := runCmd(ctx, 20*time.Minute, a.cfg.Workspace, string(in), "uv", "run", "--quiet", script)
+	in, _ := json.Marshal(map[string]any{"path": path, "model": a.conf().WhisperModel})
+	out, err := runCmd(ctx, 20*time.Minute, a.conf().Workspace, string(in), "uv", "run", "--quiet", script)
 	i, j := strings.Index(out, "<<<T>>>"), strings.LastIndex(out, "<<<E>>>")
 	if i < 0 || j < i {
 		if err == nil {
@@ -313,7 +313,7 @@ func (a *App) tgDownload(fileID, name, mt string) (*Attachment, error) {
 	if err := a.tg("getFile", map[string]any{"file_id": fileID}, &info); err != nil {
 		return nil, err
 	}
-	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Get("https://api.telegram.org/file/bot" + a.tgToken() + "/" + info.FilePath)
+	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Get(tgAPI + "/file/bot" + a.tgToken() + "/" + info.FilePath)
 	if err != nil {
 		return nil, fmt.Errorf("telegram download: network error") // the raw error would contain the bot token
 	}
@@ -355,7 +355,7 @@ func (a *App) tgSendFile(chat int64, f Attachment) {
 		part, _ := mw.CreateFormFile(field, f.Name)
 		io.Copy(part, src)
 		mw.Close()
-		resp, err := (&http.Client{Timeout: 10 * time.Minute}).Post("https://api.telegram.org/bot"+a.tgToken()+"/"+method, mw.FormDataContentType(), &body)
+		resp, err := (&http.Client{Timeout: 10 * time.Minute}).Post(tgAPI+"/bot"+a.tgToken()+"/"+method, mw.FormDataContentType(), &body)
 		if err != nil {
 			return fmt.Errorf("telegram %s: network error", method)
 		}

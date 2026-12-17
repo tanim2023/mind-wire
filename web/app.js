@@ -190,7 +190,7 @@ function app() {
       {t: 'Raw', i: '<path d="M9 7l-5 5 5 5M15 7l5 5-5 5"/>'},
       {t: 'Settings', i: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>'},
     ],
-    secs: [['s-health', 'Health'], ['s-apis', 'APIs'], ['s-models', 'Models for each job'], ['s-behaviour', 'Behaviour'], ['s-prompts', 'System prompts'], ['s-telegram', 'Telegram'], ['s-signin', 'Sign-in'], ['s-backups', 'Backups']], runPg: {page: 1, size: 50, total: 0, more: false, busy: false},
+    secs: [['s-health', 'Health', ''], ['s-apis', 'APIs', 'Models'], ['s-models', 'Models for each job', 'Models'], ['s-behaviour', 'Behaviour', 'Agent'], ['s-prompts', 'System prompts', 'Agent'], ['s-system', 'Limits and folders', 'Agent'], ['s-telegram', 'Telegram', 'Access'], ['s-signin', 'Sign-in', 'Access'], ['s-network', 'Network access', 'Access'], ['s-backups', 'Backups', 'Data']], conf: null, confEdit: {}, confMsg: '', net: {access: 'local', port: 8765}, netBusy: false, netMsg: '', runPg: {page: 1, size: 50, total: 0, more: false, busy: false},
     pending: [], uploading: false, recording: false, dragging: false,
     settings: null, saved: '', saving: false, setup: null, savedSetup: '', savedEmbed: '', schedules: [], sched: {title: '', prompt: '', run_at: '', repeat_minutes: 0, times: '', until: ''}, backups: null, backingUp: false,
     theme: localStorage.getItem('theme') || '',
@@ -278,13 +278,24 @@ function app() {
       if (k === 'monday') { d.setDate(d.getDate() + ((8 - d.getDay()) % 7 || 7)); d.setHours(9, 0, 0, 0); }
       this.sched.run_at = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
     },
-    secGo(id) { const el = document.getElementById(id); if (el) { this.sec = id; el.scrollIntoView({behavior: 'smooth', block: 'start'}); } },
-    secSpy() {   // the settings menu marks the section being read
-      if (this.tab !== 'Settings') return;
-      let cur = this.secs[0][0];
-      for (const [id] of this.secs) { const el = document.getElementById(id); if (el && el.offsetParent && el.getBoundingClientRect().top < 140) cur = id; }
-      if (innerHeight + scrollY >= document.documentElement.scrollHeight - 4) { const last = this.secs.filter(([id]) => { const el = document.getElementById(id); return el && el.offsetParent; }).pop(); if (last) cur = last[0]; }
-      this.sec = cur;
+    // Settings shows one section at a time; the menu beside it switches between them
+    secGo(id) {
+      if (!this.secs.some(x => x[0] === id)) return;
+      this.sec = id;
+      scrollTo({top: 0});
+    },
+    // on a phone the menu is one row that scrolls sideways: keep the section being shown in view
+    secShow() {
+      const nav = document.querySelector('.secnav'), on = nav && nav.querySelector('a.on');
+      if (on && nav.scrollWidth > nav.clientWidth) nav.scrollTo({left: on.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2, behavior: 'smooth'});
+    },
+    // what the menu shows beside a section's name: a dot for changes not saved yet, a number for chats waiting
+    secMark(id) {
+      if (id === 's-apis' || id === 's-models') return this.setupDirty() ? '•' : '';
+      if (id === 's-system') return this.conf && this.confDirty() ? '•' : '';
+      if (id === 's-network') return this.netDirty() ? '•' : '';
+      if (id === 's-telegram') { const n = this.settings ? Object.keys(this.settings.tg_pending || {}).length : 0; return n ? String(n) : ''; }
+      return '';
     },
     // ---------- addresses: each page and view has its own, so Back, Forward and reloading keep the place ----------
     hashNow() {
@@ -292,6 +303,7 @@ function app() {
       if (t === 'Memory') return '#/memory/' + this.memView;
       if (t === 'Activity') return this.run ? '#/activity/run/' + this.run.run.id : '#/activity/' + this.actView;
       if (t === 'Raw') return '#/raw' + (this.rawId ? '/' + this.rawId : '');
+      if (t === 'Settings') return '#/settings/' + this.sec.slice(2);
       return '#/' + t.toLowerCase();
     },
     applyRoute(h) {
@@ -301,6 +313,7 @@ function app() {
       if (tab === 'Raw') return this.openRaw(+a || 0);
       if (tab === 'Memory' && /^(graph|list)$/.test(a)) this.memView = a;
       if (tab === 'Activity' && /^(overview|runs|live)$/.test(a)) this.actView = a;
+      if (tab === 'Settings' && this.secs.some(x => x[0] === 's-' + a)) this.sec = 's-' + a;
       if (tab !== this.tab || tab === 'Memory' || tab === 'Activity') this.go(tab);
     },
     clock(t) { const d = t ? new Date(t) : new Date(); return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); },
@@ -354,6 +367,7 @@ function app() {
         });
       });
       addEventListener('hashchange', () => { if (location.hash !== this.hashNow()) this.applyRoute(location.hash); });
+      Alpine.effect(() => { if (this.tab === 'Settings' && this.sec && this.settings) setTimeout(() => this.secShow(), 60); });
       Alpine.effect(() => {
         document.title = (this.busy > 0 ? '● Working · ' : this.unseen ? '✓ Answer ready · ' : this.mw.active ? '◌ Re-thinking · ' : '') + 'Mind-wire';
       });
@@ -363,7 +377,6 @@ function app() {
         const b = e.target.closest && e.target.closest('.ccopy');
         if (b) { const c = b.parentElement.querySelector('code'); if (c) this.copy(c.textContent, b); }
       });
-      addEventListener('scroll', () => this.secSpy(), {passive: true});
       G = new MindGraph(this.$refs.canvas, id => this.openNode(id), true);
       M = new MindGraph(this.$refs.mcanvas, id => this.openNode(id), true);
       W = new MindGraph(this.$refs.wcanvas, id => this.openNode(id), true);
@@ -438,10 +451,12 @@ function app() {
       if (!runId) return;
       const d = await this.api('/api/run/' + runId + '/memory');
       d.nodes.forEach(n => { if (n.how === 'recalled' && n.kind === 'skill') n.how = 'skill'; });
-      const known = new Set(this.side.run === runId ? this.side.nodes.map(n => n.id) : d.nodes.map(n => n.id));
+      // a pulse for every change while the run is followed: a memory newly reached, or one whose part in the run grew
+      const state = n => n.how + (n.looked ? '+' : '');
+      const before = this.side.run === runId ? new Map(this.side.nodes.map(n => [n.id, state(n)])) : null;
       this.side = {run: runId, nodes: d.nodes, edges: d.edges};
       M.setData(d.nodes.map(n => ({...n})), d.edges);
-      d.nodes.filter(n => !known.has(n.id)).forEach(n => M.pulse(n.id, n.how));
+      if (before) d.nodes.filter(n => before.get(n.id) !== state(n)).forEach(n => M.pulse(n.id, n.looked && before.has(n.id) && before.get(n.id) === n.how ? 'found' : n.how));
     },
     sideSoon(runId) { clearTimeout(sideTimer); sideTimer = setTimeout(() => this.loadSide(runId), 300); },
     toggleSide() { this.showSide = !this.showSide; localStorage.setItem('side', this.showSide ? '1' : '0'); if (this.showSide) this.$nextTick(() => { M.resize(); M.fit(); }); },
@@ -628,6 +643,9 @@ function app() {
           case 'schedule':
             if (this.tab === 'Tasks') this.loadSchedules();
             break;
+          case 'telegram':   // a chat asked to be let in, or was approved from Telegram
+            if (this.settings) this.api('/api/settings').then(n => { this.settings.tg_pending = n.tg_pending; this.settings.tg_allowed = n.tg_allowed; });
+            break;
           case 'terminals':
             this.loadTerms();
             break;
@@ -663,13 +681,13 @@ function app() {
         ['Go to', 'Chat', go('Chat')], ['Go to', 'Tasks and reminders', go('Tasks')], ['Go to', 'Memory list', go('Memory', () => this.setMem('list'))],
         ['Go to', 'Memory graph', go('Memory', () => this.setMem('graph'))], ['Go to', 'Activity overview', go('Activity', () => this.setAct('overview'))],
         ['Go to', 'Runs', go('Activity', () => this.setAct('runs'))], ['Go to', 'Live activity', go('Activity', () => this.setAct('live'))],
-        ['Go to', 'Raw request of the last run', go('Raw')], ['Go to', 'Settings, providers and models', go('Settings')],
+        ['Go to', 'Raw request of the last run', go('Raw')], ...this.secs.map(x => ['Settings', x[1], go('Settings', () => this.secGo(x[0]))]),
         ['Action', 'New conversation', go('Chat', () => this.newChat())], ['Action', 'New memory', () => this.newNode()],
         ['Action', 'Watch mind-wire', () => this.mwShow()], ['Action', 'Show or hide the memory panel', go('Chat', () => this.toggleSide())],
         ['Action', 'Switch light / dark', () => this.setTheme()],
       ];
       if (this.auth.password_set) acts.push(['Action', 'Sign out', () => this.signOut()]);
-      return acts.filter(a => !q || a[1].toLowerCase().includes(q)).map(a => ({k: a[1], kind: a[0], label: a[1], run: a[2]}))
+      return acts.filter(a => !q || (a[0] + ' ' + a[1]).toLowerCase().includes(q)).map(a => ({k: a[1], kind: a[0], label: a[1], run: a[2]}))
         .concat(this.pal.mem.map(n => ({k: 'n' + n.id, kind: n.kind, label: '#' + n.id + '  ' + n.title, run: () => this.openNode(n.id)})));
     },
     palSearch() {
@@ -1010,18 +1028,62 @@ function app() {
     memAll() { return this.memKinds.reduce((a, k) => a + k.n, 0); },
     memSoon() { clearTimeout(memTimer); memTimer = setTimeout(() => this.loadMem(0, true), 400); },   // many memory events arrive together during a run
     async openNode(id) { this.node = await this.api('/api/node/' + id); if (G) G.pulse(id, 'lit'); },
-    newNode() { this.node = {node: {id: 0, kind: 'fact', title: '', body: '', status: 'active'}, edges: [], history: [], source: []}; },
+    newNode() { this.node = {node: {id: 0, kind: 'fact', title: '', summary: '', body: '', status: 'active'}, edges: [], history: [], source: []}; },
     async saveNode() {
       const n = this.node.node;
-      if (n.id) await this.api('/api/node/' + n.id, {title: n.title, body: n.body, status: n.status});
-      else n.id = (await this.api('/api/node', {kind: n.kind, title: n.title, body: n.body})).id;
+      if (n.id) await this.api('/api/node/' + n.id, {title: n.title, summary: n.summary, body: n.body, status: n.status});
+      else n.id = (await this.api('/api/node', {kind: n.kind, title: n.title, summary: n.summary, body: n.body})).id;
       await this.openNode(n.id);
       if (this.tab === 'Memory') this.loadMem();
     },
     async loadSettings() {
       this.settings = await this.api('/api/settings');
       this.prompts = await this.api('/api/prompts');
+      await this.loadConf();
       await this.loadSetup();
+    },
+    // ---------- what config.json can set: network access, limits, recall, folders ----------
+    confTake(c) {
+      this.conf = c; this.net = {access: c.access, port: c.port};
+      this.confEdit = Object.fromEntries(c.fields.map(f => [f.key, f.value === null || f.value === undefined ? '' : String(f.value)]));
+    },
+    async loadConf() { this.confTake(await this.api('/api/config')); },
+    confGroups() {
+      const out = [];
+      for (const f of this.conf.fields) { let g = out.find(x => x.name === f.group); if (!g) out.push(g = {name: f.group, fields: []}); g.fields.push(f); }
+      return out;
+    },
+    confChanged() { return this.conf.fields.filter(f => String(this.confEdit[f.key]).trim() !== String(f.value === null || f.value === undefined ? '' : f.value)); },
+    confDirty() { return this.confChanged().length > 0; },
+    async saveConf() {
+      const values = {};
+      for (const f of this.confChanged()) {
+        const v = String(this.confEdit[f.key]).trim();
+        if (f.type === 'text') { values[f.key] = v; continue; }
+        if (v === '' || isNaN(Number(v))) { this.toast(f.label + ' (' + f.group + '): a number is needed', 'bad'); return; }
+        values[f.key] = Number(v);
+      }
+      if (!Object.keys(values).length) return;
+      this.confTake(await this.api('/api/config', {values}));
+      this.confMsg = 'Saved, and in use'; setTimeout(() => this.confMsg = '', 2500);
+      this.loadHealth();
+    },
+    async confReset(f) { this.confTake(await this.api('/api/config', {values: {[f.key]: null}})); },
+    netDirty() { return this.conf && (this.net.access !== this.conf.access || Number(this.net.port) !== this.conf.port); },
+    async saveNet() {
+      const port = Number(this.net.port), moved = port !== this.conf.port;
+      this.netBusy = true;
+      try {
+        this.confTake(await this.api('/api/config', {access: this.net.access, port}));
+        if (moved) {   // the page itself is now at the new port: go there
+          this.netMsg = 'Moving to port ' + port + '…';
+          setTimeout(() => { location.port = String(port); }, 1200);
+          return;
+        }
+        // on the same port the address is closed and opened again just after this answer: look once it is back
+        this.netMsg = 'Applied';
+        setTimeout(async () => { try { await this.loadConf(); } catch (e) {} this.netBusy = false; setTimeout(() => this.netMsg = '', 2500); }, 2000);
+      } catch (e) { this.netBusy = false; }
     },
     async savePrompts() {
       await this.api('/api/prompts', {agent: this.prompts.agent, mindwire: this.prompts.mindwire});
@@ -1088,7 +1150,8 @@ function app() {
       for (const p of (this.setup ? this.setup.providers : [])) for (const m of p.models) if (m.type === type && m.id) out.push({ref: p.id + '/' + m.id, label: (this.setup.providers.length > 1 ? p.name + ' · ' : '') + m.id, m});
       return out;
     },
-    effortsOf(ref) { const f = this.modelsOf('chat').find(m => m.ref === ref || (!ref && m.ref === this.setup.agent.model)); return f ? f.m.efforts : []; },
+    // the thinking levels that can be chosen for a model: the ones marked on it, or the usual ones when none is marked
+    effortsOf(ref) { const f = this.modelsOf('chat').find(m => m.ref === ref || (!ref && m.ref === this.setup.agent.model)); return !f ? [] : (f.m.efforts || []).length ? f.m.efforts : (this.setup.default_efforts || ['low', 'medium', 'high']); },
     fixEfforts() { for (const c of [this.setup.agent, this.setup.mindwire]) if (c.effort && !this.effortsOf(c.model).includes(c.effort)) c.effort = ''; },
     toggle(list, v) { const i = list.indexOf(v); if (i < 0) list.push(v); else list.splice(i, 1); },
     addProvider() {

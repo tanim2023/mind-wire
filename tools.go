@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,15 +26,9 @@ type ToolDef struct {
 }
 
 var agentTools = []string{"search_memory", "add_memory", "update_memory", "search_history", "reminder", "bash"}
-var mindwireTools = []string{"search_memory", "add_memory", "update_memory", "read_run", "read_message", "set_working_state", "rate_memory", "review_kind"}
+var mindwireTools = []string{"search_memory", "add_memory", "update_memory", "read_run", "read_message", "set_working_state", "rate_memory", "review_kind", "query_graph"}
 
-// mwTools is mind-wire's tool list: with the graph index it can also ask the graph questions in Cypher.
-func (a *App) mwTools() []string {
-	if a.mem.graphOn() {
-		return append(append([]string{}, mindwireTools...), "query_graph")
-	}
-	return mindwireTools
-}
+func (a *App) mwTools() []string { return mindwireTools }
 
 // names a model may use out of habit
 var toolAlias = map[string]string{"keyword_search": "search_history", "shell": "bash", "terminal": "bash"}
@@ -115,8 +111,8 @@ func metaArg(m map[string]any) string {
 // shell returns the POSIX shell the bash tool runs. Skills are written for one shell, so there is no silent
 // fallback to a different one: on Windows without Git Bash the tool reports what to install.
 func (a *App) shell() (string, error) {
-	if a.cfg.Shell != "" {
-		return a.cfg.Shell, nil
+	if a.conf().Shell != "" {
+		return a.conf().Shell, nil
 	}
 	if runtime.GOOS != "windows" {
 		return "sh", nil
@@ -142,15 +138,36 @@ func (a *App) shellName() string {
 	return "sh"
 }
 
-// cmdEnv is added to the environment of every command the agent runs (set once at start-up).
-var cmdEnv = []string{"PYTHONIOENCODING=utf-8", "PYTHONUTF8=1"}
+// cmdEnv is added to the environment of every command the agent runs. setCmdEnv makes it, at start and
+// whenever a setting it depends on changes.
+var cmdEnvNow atomic.Pointer[[]string]
+
+func cmdEnv() []string {
+	if p := cmdEnvNow.Load(); p != nil {
+		return *p
+	}
+	return []string{"PYTHONIOENCODING=utf-8", "PYTHONUTF8=1"}
+}
+
+func (a *App) setCmdEnv() {
+	c := a.conf()
+	_, port, _ := net.SplitHostPort(c.Listen)
+	env := []string{"PYTHONIOENCODING=utf-8", "PYTHONUTF8=1", "MW_DATA=" + filepath.ToSlash(c.DataDir), "MW_WORKSPACE=" + filepath.ToSlash(c.Workspace),
+		"MW_URL=http://127.0.0.1:" + port, "MW_KEY=" + a.localKey} // the agent's own API, e.g. for image generation
+	if dir, err := mwInstall(c.DataDir); err == nil { // the built-in file commands: `mw` is found before anything else of that name
+		env = append(env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	} else {
+		log.Printf("the mw command could not be set up: %v", err)
+	}
+	cmdEnvNow.Store(&env)
+}
 
 func runCmd(ctx context.Context, timeout time.Duration, dir, stdin, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), cmdEnv...)
+	cmd.Env = append(os.Environ(), cmdEnv()...)
 	cmd.WaitDelay = 3 * time.Second
 	killTree(cmd)
 	if stdin != "" {
@@ -228,11 +245,23 @@ func (a *App) Execute(ctx context.Context, r *Run, name, argsJSON string, allowe
 func (a *App) initTools() {
 	a.tools = map[string]*ToolDef{}
 
-	a.reg("search_memory", "Search your long-term memory (facts, people, projects, skills) by meaning and keywords. Returns the best matches with a match score and their connections. Give node_ids instead of a query to walk the connections outward from those nodes. To look over the whole of memory give list=true (every memory as one line, optionally one kind), and to find what needs tidying give audit=true (unconnected memories, connections to superseded ones, duplicates).",
-		`{"type":"object","properties":{"query":{"type":"string"},"min_score":{"type":"integer","description":"lowest match score to return, 0-100, default 50"},"top":{"type":"integer","description":"how many matches, default 5, max 20"},"kind":{"type":"string","description":"optional: only this kind, e.g. skill, rule, fact, preference, person, project, task_state, thread"},"node_ids":{"type":"array","items":{"type":"integer"},"description":"walk the graph from these nodes instead of searching"},"depth":{"type":"integer","description":"hops to follow from node_ids, default 2, max 4"},"relation":{"type":"string","description":"optional, with node_ids: only follow connections with this name"},"include_superseded":{"type":"boolean","description":"also superseded memories and closed threads"},"list":{"type":"boolean","description":"list every memory as one line instead of searching; kind and include_superseded apply"},"page":{"type":"integer","description":"page of the list, default 1"},"audit":{"type":"boolean","description":"report what in the graph looks out of order"}}}`,
+	a.reg("search_memory", "Search your long-term memory (facts, people, projects, skills) by meaning and keywords. Returns the best matches with a match score and their connections. Give node_ids instead of a query to walk the connections outward from those nodes, or node_ids with full=true to read those memories whole (a memory too long to show in a list ends with a line saying so). To look over the whole of memory give list=true (every memory as one line, optionally one kind), and to find what needs tidying give audit=true (unconnected memories, connections to superseded ones, duplicates).",
+		`{"type":"object","properties":{"query":{"type":"string"},"min_score":{"type":"integer","description":"lowest match score to return, 0-100, default 50"},"top":{"type":"integer","description":"how many matches, default 5, max 20"},"kind":{"type":"string","description":"optional: only this kind, e.g. skill, rule, fact, preference, person, project, task_state, thread"},"node_ids":{"type":"array","items":{"type":"integer"},"description":"walk the graph from these nodes instead of searching"},"depth":{"type":"integer","description":"hops to follow from node_ids, default 2, max 4"},"relation":{"type":"string","description":"optional, with node_ids: only follow connections with this name"},"full":{"type":"boolean","description":"with node_ids: read those memories whole instead of walking from them"},"from":{"type":"integer","description":"with full: character of the text to start at, for the next page"},"include_superseded":{"type":"boolean","description":"also superseded memories and closed threads"},"list":{"type":"boolean","description":"list every memory as one line instead of searching; kind and include_superseded apply"},"page":{"type":"integer","description":"page of the list, default 1"},"audit":{"type":"boolean","description":"report what in the graph looks out of order"}}}`,
 		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
 			if ids := idList(args["node_ids"]); len(ids) > 0 {
-				return a.mem.Traverse(ids, iArg(args, "depth", 2), sArg(args, "relation")), nil
+				if on, _ := args["full"].(bool); on {
+					var parts []string
+					for _, id := range ids[:min(len(ids), 5)] {
+						r.touch(id, "found")
+						parts = append(parts, a.mem.Full(id, iArg(args, "from", 0)))
+					}
+					return strings.Join(parts, "\n\n"), nil
+				}
+				out, shown := a.mem.Traverse(ids, iArg(args, "depth", 2), sArg(args, "relation"))
+				for _, id := range shown {
+					r.touch(id, "found")
+				}
+				return out, nil
 			}
 			inc, _ := args["include_superseded"].(bool)
 			if on, _ := args["audit"].(bool); on {
@@ -245,8 +274,8 @@ func (a *App) initTools() {
 			if q == "" {
 				return "", fmt.Errorf("give a query, node_ids to walk the graph, list=true to see every memory, or audit=true")
 			}
-			minScore := float64(min(max(iArg(args, "min_score", a.cfg.RecallMinScore), 0), 100))
-			nodes, err := a.mem.Search(ctx, Find{Query: q, K: min(max(iArg(args, "top", a.cfg.RecallTop), 1), 20), Kind: normKind(sArg(args, "kind")), Dead: inc, Min: minScore})
+			minScore := float64(min(max(iArg(args, "min_score", a.conf().RecallMinScore), 0), 100))
+			nodes, err := a.mem.Search(ctx, Find{Query: q, K: min(max(iArg(args, "top", a.conf().RecallTop), 1), 20), Kind: normKind(sArg(args, "kind")), Dead: inc, Min: minScore})
 			if err != nil {
 				return "", err
 			}
@@ -266,24 +295,22 @@ func (a *App) initTools() {
 			return sb.String(), nil
 		})
 
-	a.reg("add_memory", "Store new memories and/or connections. A node has a name (short, specific, self-contained), a description (the details), a kind (fact, preference, person, project, decision, skill, rule, task_state, thread, or a new kind of your own when none fits) and optional meta data. A thread is something left open with the user; it starts open and is closed with update_memory status 'closed'; meta {\"due\":\"YYYY-MM-DD\"} if it has a date. A rule is found by meaning when it matches a request or a command; give it meta {\"scope\":\"always\"} only to pin it to every task, for the few that apply almost everywhere and that no request would match. A connection joins two nodes by id, or by the ref of a node created in the same call. A node that already exists is not duplicated: its id is returned so you can update it.",
-		`{"type":"object","properties":{"nodes":{"type":"array","items":{"type":"object","properties":{"ref":{"type":"string","description":"temporary name to use in connections"},"kind":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"meta":{"type":"object","description":"optional extra fields, e.g. date, source, importance; scope for a rule; due for a thread"}},"required":["name"]}},"connections":{"type":"array","items":{"type":"object","properties":{"from":{"description":"node id or ref"},"to":{"description":"node id or ref"},"relation":{"type":"string","description":"e.g. works_at, part_of, caused_by, prefers, contradicts"}},"required":["from","to","relation"]}}}}`,
+	a.reg("add_memory", "Store new memories and/or connections. A node has a name (short, specific, self-contained), a description (the details), a summary when the description is long (one or two sentences on what it holds: it is shown in its place in lists), a kind (fact, preference, person, project, decision, skill, rule, task_state, thread, or a new kind of your own when none fits) and optional meta data. A thread is something left open with the user; it starts open and is closed with update_memory status 'closed'; meta {\"due\":\"YYYY-MM-DD\"} if it has a date. A rule is found by meaning when it matches a request or a command; give it meta {\"scope\":\"always\"} only to pin it to every task, for the few that apply almost everywhere and that no request would match. A connection joins two nodes by id, or by the ref of a node created in the same call. A node that already exists is not duplicated: its id is returned so you can update it.",
+		`{"type":"object","properties":{"nodes":{"type":"array","items":{"type":"object","properties":{"ref":{"type":"string","description":"temporary name to use in connections"},"kind":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"summary":{"type":"string","description":"only for a long description: what it holds, in one or two sentences"},"meta":{"type":"object","description":"optional extra fields, e.g. date, source, importance; scope for a rule; due for a thread"}},"required":["name"]}},"connections":{"type":"array","items":{"type":"object","properties":{"from":{"description":"node id or ref"},"to":{"description":"node id or ref"},"relation":{"type":"string","description":"e.g. works_at, part_of, caused_by, prefers, contradicts"}},"required":["from","to","relation"]}}}}`,
 		toolAddMemory)
 
 	a.reg("update_memory", "Change existing memories and/or connections. For a node give its id, the fields to change, and a reason (the old version is kept in history; nothing is deleted). Set status to 'superseded' when a memory is no longer true. A thread (kind thread) is closed with status 'closed' when it is done, answered or dropped, and reopened with status 'active'. Connections are added, or removed with remove=true.",
-		`{"type":"object","properties":{"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"description":{"type":"string","description":"full new description"},"kind":{"type":"string"},"meta":{"type":"object"},"status":{"type":"string","enum":["active","superseded","closed"],"description":"closed: only for a thread"},"reason":{"type":"string","description":"why it changed"}},"required":["id","reason"]}},"connections":{"type":"array","items":{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"},"relation":{"type":"string"},"remove":{"type":"boolean"}},"required":["from","to","relation"]}}}}`,
+		`{"type":"object","properties":{"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"description":{"type":"string","description":"full new description"},"summary":{"type":"string","description":"new summary: one or two sentences on what the description holds"},"kind":{"type":"string"},"meta":{"type":"object"},"status":{"type":"string","enum":["active","superseded","closed"],"description":"closed: only for a thread"},"reason":{"type":"string","description":"why it changed"}},"required":["id","reason"]}},"connections":{"type":"array","items":{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"},"relation":{"type":"string"},"remove":{"type":"boolean"}},"required":["from","to","relation"]}}}}`,
 		toolUpdateMemory)
 
-	a.reg("search_history", "Search the raw chat history by keywords: user messages, your answers and tool results. Or read one message in full with message_id.",
-		`{"type":"object","properties":{"query":{"type":"string","description":"keywords"},"message_id":{"type":"integer"},"limit":{"type":"integer","description":"default 8, max 20"}}}`,
+	a.reg("search_history", "Search the raw chat history by keywords: user messages, your answers and tool results. Each hit is a short snippet with its message id. Read one message whole with message_id (long ones come in pages: the last line says how to get the next), or the conversation around one with around (the messages just before and after it, in order).",
+		`{"type":"object","properties":{"query":{"type":"string","description":"keywords"},"message_id":{"type":"integer","description":"read this message whole"},"from":{"type":"integer","description":"with message_id: character to start at, for the next page"},"around":{"type":"integer","description":"message id: show the conversation just before and after it"},"limit":{"type":"integer","description":"hits, default 8, max 20; with around: messages on each side, default 4, max 10"}}}`,
 		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
 			if id, ok := toID(args["message_id"]); ok && id > 0 {
-				rows := a.q(`SELECT role, tool_name, content, created_at FROM messages WHERE id=?`, id)
-				if len(rows) == 0 {
-					return "", fmt.Errorf("message %d not found", id)
-				}
-				m := rows[0]
-				return fmt.Sprintf("[%v] %v %v:\n%s", m["created_at"], m["role"], m["tool_name"], fmt.Sprint(m["content"])), nil
+				return a.messagePage(id, iArg(args, "from", 0), "search_history message_id="+fmt.Sprint(id)+" from=%d for the next page")
+			}
+			if id, ok := toID(args["around"]); ok && id > 0 {
+				return a.messagesAround(id, min(max(iArg(args, "limit", 4), 1), 10))
 			}
 			fq := ftsQuery(sArg(args, "query"))
 			if fq == "" {
@@ -421,35 +448,13 @@ func (a *App) initTools() {
 			if !ok {
 				return "", fmt.Errorf("id is required")
 			}
-			rows := a.q(`SELECT run_id, role, content, tool_name, tool_args, created_at FROM messages WHERE id=?`, id)
-			if len(rows) == 0 {
-				return "", fmt.Errorf("there is no message #%d", id)
-			}
-			m := rows[0]
-			head := fmt.Sprintf("#%d, %v, run %v, %v", id, m["role"], m["run_id"], m["created_at"])
-			text := fmt.Sprint(m["content"])
-			if m["role"] == "tool" {
-				head = fmt.Sprintf("#%d, tool call %v, run %v, %v", id, m["tool_name"], m["run_id"], m["created_at"])
-				text = "args: " + fmt.Sprint(m["tool_args"]) + "\nresult:\n" + text
-			}
-			rs := []rune(text)
-			from := min(max(iArg(args, "from", 0), 0), len(rs))
-			to := min(from+mwPageMax, len(rs))
-			out := head + "\n" + string(rs[from:to])
-			if from > 0 || to < len(rs) {
-				out += fmt.Sprintf("\n[characters %d to %d of %d", from, to, len(rs))
-				if to < len(rs) {
-					out += fmt.Sprintf("; read_message with from=%d for the next page", to)
-				}
-				out += "]"
-			}
-			return out, nil
+			return a.messagePage(id, iArg(args, "from", 0), "read_message with from=%d for the next page")
 		})
 
-	a.reg("query_graph", "Ask the memory graph a question in Cypher (read-only), for what search_memory cannot answer: how two nodes are connected, nodes with no connections, the most connected nodes, counts by kind, nodes with the same name. Graph: "+graphSchemaText+" At most 60 rows come back, so count and group rather than list. Change memory with add_memory and update_memory, not here.",
-		`{"type":"object","properties":{"query":{"type":"string","description":"one MATCH ... RETURN statement, e.g. MATCH (m:Memory) WHERE m.status = 'active' AND NOT (m)-[:LINK]-() RETURN m.id, m.kind, m.title LIMIT 30"}},"required":["query"]}`,
+	a.reg("query_graph", "Ask the memory graph a question in SQL (read-only, SQLite), for what search_memory cannot answer: how two nodes are connected, the most connected nodes, counts by kind or by relation. Tables: "+graphSchemaText+" At most 60 rows come back, so count and group rather than list. Change memory with add_memory and update_memory, not here.",
+		`{"type":"object","properties":{"query":{"type":"string","description":"one SELECT statement, e.g. SELECT n.id, n.title, COUNT(*) AS links FROM nodes n JOIN edges e ON e.src = n.id OR e.dst = n.id GROUP BY n.id ORDER BY links DESC LIMIT 5"}},"required":["query"]}`,
 		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
-			return a.mem.Cypher(ctx, first(args, "query", "cypher"))
+			return a.mem.Query(ctx, first(args, "query", "sql"))
 		})
 
 	a.reg("rate_memory", "Record how a memory, skill or rule did in use. 'misled' when it caused a wrong answer or a failed task (the user corrected the agent, or a run failed by following it); 'helped' when it clearly made a task work. This is its track record: it moves the memory up or down in search and does not change its text. Fix the text with update_memory as well when it is wrong.",
@@ -481,10 +486,13 @@ func (a *App) initTools() {
 			return a.reviewKind(ctx, r, sArg(args, "kind"), sArg(args, "action"), sArg(args, "meaning"), sArg(args, "into"))
 		})
 
-	a.reg("set_working_state", "Replace the always-visible working state: current goals and key standing facts about the user. Open threads and follow-ups do not belong here: they are memories of kind thread. Keep it under 1200 characters.",
+	a.reg("set_working_state", "Replace the always-visible working state: a few plain words on who the user is and what they are working on now. No skills, rules, tool tips, formatting preferences or memory numbers (those are found by search), and no open threads. At most 600 characters; a longer text is refused.",
 		`{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}`,
 		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
-			text := clip(sArg(args, "text"), 2000)
+			text := strings.TrimSpace(sArg(args, "text"))
+			if n := len([]rune(text)); n > workingStateMax {
+				return "", fmt.Errorf("the working state has %d characters, the limit is %d. Keep only who the user is and their current goals; leave out skills, rules, tool tips and formatting preferences, which are found by search", n, workingStateMax)
+			}
 			var id int64
 			if a.db.QueryRow(`SELECT id FROM nodes WHERE kind='working_state' ORDER BY id LIMIT 1`).Scan(&id) != nil {
 				_, _, err := a.mem.Add(ctx, "working_state", "Working state", text, "", 0, "mindwire")
@@ -493,6 +501,9 @@ func (a *App) initTools() {
 			return "working state updated", a.mem.Update(ctx, id, NodeEdit{Body: text}, "mind-wire refresh", "mindwire")
 		})
 }
+
+// workingStateMax is the most characters the working state may have: it is in every prompt, so it stays small.
+const workingStateMax = 600
 
 func toolAddMemory(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
 	nodes, _ := args["nodes"].([]any)
@@ -508,7 +519,8 @@ func toolAddMemory(ctx context.Context, a *App, r *Run, args map[string]any) (st
 	for _, x := range nodes {
 		n, _ := x.(map[string]any)
 		name := first(n, "name", "title")
-		id, existed, err := a.mem.Add(ctx, sArg(n, "kind"), name, first(n, "description", "body"), metaArg(n), r.UserMsgID, r.By)
+		id, existed, err := a.mem.AddNode(ctx, NewNode{Kind: sArg(n, "kind"), Title: name, Body: first(n, "description", "body"),
+			Summary: sArg(n, "summary"), Meta: metaArg(n), SrcMsg: r.UserMsgID, By: r.By})
 		if err != nil {
 			fmt.Fprintf(&sb, "node %q failed: %v\n", name, err)
 			continue
@@ -578,7 +590,7 @@ func toolUpdateMemory(ctx context.Context, a *App, r *Run, args map[string]any) 
 			failed++
 			continue
 		}
-		edit := NodeEdit{Title: first(n, "name", "title"), Body: first(n, "description", "body"), Kind: sArg(n, "kind"), Meta: metaArg(n), Status: sArg(n, "status")}
+		edit := NodeEdit{Title: first(n, "name", "title"), Body: first(n, "description", "body"), Summary: sArg(n, "summary"), Kind: sArg(n, "kind"), Meta: metaArg(n), Status: sArg(n, "status")}
 		if err := a.mem.Update(ctx, id, edit, sArg(n, "reason"), r.By); err != nil {
 			fmt.Fprintf(&sb, "node #%d failed: %v\n", id, err)
 			failed++
@@ -621,15 +633,23 @@ func toolUpdateMemory(ctx context.Context, a *App, r *Run, args map[string]any) 
 	return sb.String(), nil
 }
 
-// backfill fills in embeddings that could not be made earlier (e.g. the embedding server was down).
+// backfill fills in embeddings that could not be made earlier (e.g. the embedding server was down). It runs at
+// start and every few minutes; it stops at the first failure, since the server is then most likely still down.
 func (a *App) backfill() {
+	a.reembed.mu.Lock()
+	busy := a.reembed.Running // every vector is being made again: nothing to fill in beside that
+	a.reembed.mu.Unlock()
+	if busy || !a.backfilling.CompareAndSwap(false, true) {
+		return
+	}
+	defer a.backfilling.Store(false)
 	ctx := context.Background()
 	for _, n := range a.q(`SELECT id, kind, title, body FROM nodes WHERE embedding IS NULL LIMIT 500`) {
-		if vec, e := a.llm.EmbedOne(ctx, nodeText(fmt.Sprint(n["kind"]), fmt.Sprint(n["title"]), fmt.Sprint(n["body"]))); e == nil {
-			id := n["id"].(int64)
-			a.db.Exec(`UPDATE nodes SET embedding=? WHERE id=?`, vecToBlob(vec), id)
-			a.mem.setVec(id, vec)
+		vec, err := a.llm.EmbedOne(ctx, nodeText(fmt.Sprint(n["kind"]), fmt.Sprint(n["title"]), fmt.Sprint(n["body"])))
+		if err != nil {
+			return
 		}
+		a.mem.saveVec(n["id"].(int64), vec)
 	}
 }
 
@@ -638,7 +658,7 @@ func (a *App) backfill() {
 var starterSkills = [][2]string{
 	{"Send a file to the user", "Put the file in the outbox/ folder of the workspace: `mkdir -p outbox && cp chart.png outbox/`. Everything in outbox/ is delivered with your answer (shown in the web chat, sent on Telegram) and then moved to sent/. Works for images, audio, video, PDFs and any document, up to 50 MB each."},
 	{"Run Python code", "One-off: `uv run python -c \"print(1+1)\"`, with packages: `uv run --with requests --with pandas python script.py`. For a script you keep, declare dependencies inline (PEP 723) at the top:\n# /// script\n# dependencies = [\"requests\"]\n# ///\nand run `uv run script.py`; uv builds the environment by itself. Plain `python` may lack packages, so prefer uv."},
-	{"Write or edit a file from the shell", "Write with a quoted heredoc so nothing is expanded: `cat > path/file.txt <<'EOF'` ... `EOF`. Append with `>>`. Read a part with `sed -n '10,40p' file`, find text with `grep -n`. For an exact replacement in a file use a short Python snippet (read, str.replace, write) rather than sed when the text has slashes or quotes."},
+	{mwSkillTitle, mwSkillBody},
 	{"Fetch a web page or call an API", "`curl -sL --max-time 30 URL` for pages; add `-H 'Accept: application/json'` for APIs and pipe JSON into `python -c` or `jq` to pick fields. Save big pages to a file in .tmp/ and grep them instead of printing everything. Pages that need JavaScript return an empty shell with curl: use Playwright through `uv run --with playwright` for those."},
 	{"Keep reusable scripts as tools", "When a task will come back, save the script under tools/ in the workspace (e.g. tools/fx_rate.py, arguments on the command line, result on stdout), test it, then store a skill memory naming the script, what it does and the exact command. Check tools/ and your skills before writing a new script."},
 	{"Transcribe an audio or video file", "Voice messages from the user arrive already transcribed. For any other file: `echo '{\"path\":\"FULL_PATH_TO_FILE\"}' | uv run \"$MW_DATA/transcribe.py\"` and read the JSON between <<<T>>> and <<<E>>> in the output. The first run downloads the speech model."},
@@ -646,6 +666,7 @@ var starterSkills = [][2]string{
 
 // seedSkills gives a new database its starter skills, once.
 func (a *App) seedSkills() {
+	defer a.fileSkill() // a database from before the mw command gets its skill
 	if a.setting("skills_v1", "") == "1" {
 		return
 	}
@@ -672,14 +693,12 @@ func (a *App) reembedAll() {
 	sig := c.embedSig()
 	ctx := context.Background()
 
-	a.db.Exec(`UPDATE nodes SET embedding=NULL`)
-	// The index is rebuilt at the end. Until then search uses the vectors made so far: kept in RAM when memory is
-	// small, read back from SQLite when it is large.
-	a.mem.gready.Store(false)
+	a.db.Exec(`UPDATE nodes SET embedding=NULL, ebits=NULL`)
+	// until it is done, search uses the vectors made so far
 	a.mem.mu.Lock()
 	a.mem.vecs = map[int64][]float32{}
+	a.mem.idx = bitIndex{}
 	a.mem.mu.Unlock()
-	held := a.mem.vecsHeld.Load()
 
 	var total int
 	a.db.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&total)
@@ -718,19 +737,12 @@ func (a *App) reembedAll() {
 			st.mu.Unlock()
 			return
 		}
-		a.mem.mu.Lock()
 		for j, n := range part {
-			id := n["id"].(int64)
-			a.db.Exec(`UPDATE nodes SET embedding=? WHERE id=?`, vecToBlob(vecs[j]), id)
-			if held {
-				a.mem.vecs[id] = vecs[j]
-			}
+			a.mem.saveVec(n["id"].(int64), vecs[j])
 		}
-		a.mem.mu.Unlock()
 		report(len(part), nil)
 	}
 	a.setSetting("embedded_with", sig)
-	a.mem.graphRebuild()
 	st.mu.Lock()
 	st.Running = false
 	st.mu.Unlock()
@@ -742,14 +754,14 @@ func (a *App) reembedAll() {
 // returns the new paths. It runs before a task (leftovers of a stopped task go to sent/unsent) and after it
 // (the files become attachments of the answer), so the outbox is always empty when a task starts.
 func (a *App) sweepOutbox(sub string) []string {
-	dir := filepath.Join(a.cfg.Workspace, "outbox")
+	dir := filepath.Join(a.conf().Workspace, "outbox")
 	es, _ := os.ReadDir(dir)
 	var moved []string
 	for _, e := range es {
 		if e.IsDir() {
 			continue
 		}
-		dst := filepath.Join(a.cfg.Workspace, "sent", sub)
+		dst := filepath.Join(a.conf().Workspace, "sent", sub)
 		os.MkdirAll(dst, 0o755)
 		p := filepath.Join(dst, e.Name())
 		os.Remove(p)
@@ -760,4 +772,68 @@ func (a *App) sweepOutbox(sub string) []string {
 		moved = append(moved, p)
 	}
 	return moved
+}
+
+// messagePage gives one message whole, a page of mwPageMax characters at a time from character `from`. A tool
+// step shows its arguments with its result. next is the call for the next page, with %d for where it starts.
+func (a *App) messagePage(id int64, from int, next string) (string, error) {
+	rows := a.q(`SELECT run_id, role, content, tool_name, tool_args, created_at FROM messages WHERE id=?`, id)
+	if len(rows) == 0 {
+		return "", fmt.Errorf("there is no message #%d", id)
+	}
+	m := rows[0]
+	head := fmt.Sprintf("#%d, %v, run %v, %v", id, m["role"], m["run_id"], m["created_at"])
+	text := fmt.Sprint(m["content"])
+	if m["role"] == "tool" {
+		head = fmt.Sprintf("#%d, tool call %v, run %v, %v", id, m["tool_name"], m["run_id"], m["created_at"])
+		text = "args: " + fmt.Sprint(m["tool_args"]) + "\nresult:\n" + text
+	}
+	rs := []rune(text)
+	from = min(max(from, 0), len(rs))
+	to := min(from+mwPageMax, len(rs))
+	out := head + "\n" + string(rs[from:to])
+	if from > 0 || to < len(rs) {
+		out += fmt.Sprintf("\n[characters %d to %d of %d", from, to, len(rs))
+		if to < len(rs) {
+			out += "; " + fmt.Sprintf(next, to)
+		}
+		out += "]"
+	}
+	return out, nil
+}
+
+// aroundCut is how much of each message the conversation around a hit shows.
+const aroundCut = 300
+
+// messagesAround shows the conversation around one message: up to n chat messages (the user's and the agent's
+// answers, not tool steps) on each side, each shortened, with ids so any of them can be read whole.
+func (a *App) messagesAround(id int64, n int) (string, error) {
+	mid := a.q(`SELECT id, role, tool_name, content, created_at FROM messages WHERE id=?`, id)
+	if len(mid) == 0 {
+		return "", fmt.Errorf("there is no message #%d", id)
+	}
+	const chat = `role IN ('user','assistant') AND content != '' AND channel != 'mindwire'`
+	before := a.q(`SELECT id, role, tool_name, content, created_at FROM messages WHERE id < ? AND `+chat+` ORDER BY id DESC LIMIT ?`, id, n)
+	after := a.q(`SELECT id, role, tool_name, content, created_at FROM messages WHERE id > ? AND `+chat+` ORDER BY id LIMIT ?`, id, n)
+	var sb strings.Builder
+	line := func(m map[string]any, mark string) {
+		who := fmt.Sprint(m["role"])
+		if who == "tool" {
+			who = "tool " + fmt.Sprint(m["tool_name"])
+		}
+		text := fmt.Sprint(m["content"])
+		fmt.Fprintf(&sb, "%smsg %v [%v] %s: %s", mark, m["id"], m["created_at"], who, oneLine(text, aroundCut))
+		if l := len([]rune(text)); l > aroundCut {
+			fmt.Fprintf(&sb, " [%d characters: search_history message_id=%v]", l, m["id"])
+		}
+		sb.WriteString("\n")
+	}
+	for i := len(before) - 1; i >= 0; i-- {
+		line(before[i], "  ")
+	}
+	line(mid[0], "→ ")
+	for _, m := range after {
+		line(m, "  ")
+	}
+	return sb.String(), nil
 }

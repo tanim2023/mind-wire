@@ -67,6 +67,7 @@ func (a *App) addSchedule(s Schedule) (int64, error) {
 
 // schedulerLoop fires due tasks and makes the daily backup.
 func (a *App) schedulerLoop() {
+	filled := time.Now()
 	for {
 		for _, s := range a.q(`SELECT id, title, prompt, next_run, repeat_minutes FROM schedules WHERE enabled=1 AND state!='running' AND next_run<=? ORDER BY next_run`, now()) {
 			id, rep := s["id"].(int64), s["repeat_minutes"].(int64)
@@ -88,6 +89,10 @@ func (a *App) schedulerLoop() {
 			} else {
 				a.prune()
 			}
+		}
+		if time.Since(filled) > 10*time.Minute {
+			filled = time.Now()
+			go a.backfill() // memories written or changed while the embedding server did not answer
 		}
 		time.Sleep(20 * time.Second)
 	}
@@ -161,10 +166,10 @@ func (a *App) recoverSchedules() {
 // prune keeps the database small over months: the bulky parts of old runs (raw tool output, model thinking) are trimmed.
 // User messages, answers and memories are never touched.
 func (a *App) prune() {
-	if a.cfg.HistoryKeepDays <= 0 {
+	if a.conf().HistoryKeepDays <= 0 {
 		return
 	}
-	cutoff := time.Now().UTC().AddDate(0, 0, -a.cfg.HistoryKeepDays).Format(tsLayout)
+	cutoff := time.Now().UTC().AddDate(0, 0, -a.conf().HistoryKeepDays).Format(tsLayout)
 	res, err := a.db.Exec(`UPDATE messages SET content=substr(content,1,500) || char(10) || '[older tool output trimmed]'
 		WHERE role='tool' AND created_at<? AND length(content)>600`, cutoff)
 	if err != nil {
@@ -174,22 +179,22 @@ func (a *App) prune() {
 	a.db.Exec(`UPDATE messages SET thinking='' WHERE created_at<? AND thinking!=''`, cutoff)
 	a.db.Exec(`UPDATE runs SET raw_request='' WHERE started_at<? AND raw_request!=''`, cutoff)
 	// the saved full tool outputs of old runs go too (.tmp/runs/<run>/)
-	if es, err := os.ReadDir(filepath.Join(a.cfg.Workspace, ".tmp", "runs")); err == nil {
-		old := time.Now().AddDate(0, 0, -a.cfg.HistoryKeepDays)
+	if es, err := os.ReadDir(filepath.Join(a.conf().Workspace, ".tmp", "runs")); err == nil {
+		old := time.Now().AddDate(0, 0, -a.conf().HistoryKeepDays)
 		for _, e := range es {
 			if info, err := e.Info(); err == nil && e.IsDir() && info.ModTime().Before(old) {
-				os.RemoveAll(filepath.Join(a.cfg.Workspace, ".tmp", "runs", e.Name()))
+				os.RemoveAll(filepath.Join(a.conf().Workspace, ".tmp", "runs", e.Name()))
 			}
 		}
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
-		log.Printf("trimmed %d tool outputs older than %d days", n, a.cfg.HistoryKeepDays)
+		log.Printf("trimmed %d tool outputs older than %d days", n, a.conf().HistoryKeepDays)
 	}
 }
 
 // backup writes a consistent copy of the database and a zip of the agent's own tools, keeping the newest N.
 func (a *App) backup() (string, error) {
-	dir := filepath.Join(a.cfg.DataDir, "backups")
+	dir := filepath.Join(a.conf().DataDir, "backups")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -198,11 +203,11 @@ func (a *App) backup() (string, error) {
 	if _, err := a.db.Exec(`VACUUM INTO ?`, dbFile); err != nil {
 		return "", err
 	}
-	if err := zipDir(filepath.Join(a.cfg.Workspace, "tools"), filepath.Join(dir, "tools-"+stamp+".zip")); err != nil {
+	if err := zipDir(filepath.Join(a.conf().Workspace, "tools"), filepath.Join(dir, "tools-"+stamp+".zip")); err != nil {
 		log.Printf("tools backup: %v", err)
 	}
 	a.setSetting("last_backup", now())
-	keep := max(a.cfg.BackupKeep, 1)
+	keep := max(a.conf().BackupKeep, 1)
 	for _, pat := range []string{"agent-*.db", "tools-*.zip"} {
 		files, _ := filepath.Glob(filepath.Join(dir, pat))
 		sort.Strings(files)

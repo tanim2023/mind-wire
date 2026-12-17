@@ -31,6 +31,8 @@ type tgState struct {
 	cancel context.CancelFunc
 	Bot    string // @username once connected
 	Err    string
+	access sync.Mutex          // one change at a time to the lists of approved and waiting chats
+	albums map[string]*tgAlbum // photos and files sent together, collected until the last one has arrived
 }
 
 // tgToken is the bot token: the one saved on the Settings page, else the one in config.json.
@@ -38,7 +40,7 @@ func (a *App) tgToken() string {
 	if t := a.setting("tg_token", ""); t != "" {
 		return t
 	}
-	return a.cfg.TelegramToken
+	return a.conf().TelegramToken
 }
 
 func tgCall(ctx context.Context, token, method string, payload any, out any) error {
@@ -89,6 +91,8 @@ func (a *App) tgStart() {
 	}
 }
 
+var tgGap = 1100 * time.Millisecond // between two messages to one chat
+
 // tgPace keeps to Telegram's limit of about one message a second in a chat: it waits until this chat may be
 // written to again and books the next slot.
 func (a *App) tgPace(chat int64) {
@@ -100,7 +104,7 @@ func (a *App) tgPace(chat int64) {
 	if wait < 0 {
 		wait = 0
 	}
-	a.tgNext[chat] = time.Now().Add(wait + 1100*time.Millisecond)
+	a.tgNext[chat] = time.Now().Add(wait + tgGap)
 	a.tgs.mu.Unlock()
 	time.Sleep(wait)
 }
@@ -181,7 +185,7 @@ func tgProgressText(status, said string, trail []tgStep, running bool, turn int)
 }
 
 // tgProgress shows what the agent is doing in one Telegram message that is edited as the run goes on, and removes
-// it when the run ends. Meanwhile the chat shows "typing…". Edits are at least 3 seconds apart and only happen
+// it when the run ends. Under it is a Stop button. Meanwhile the chat shows "typing…". Edits are at least 3 seconds apart and only happen
 // when the text changed, which stays far below Telegram's limits; if Telegram still asks to slow down, the next
 // edit waits as long as it says.
 func (a *App) tgProgress(chat int64, r *Run) (done func()) {
@@ -201,7 +205,7 @@ func (a *App) tgProgress(chat int64, r *Run) (done func()) {
 	}
 	sent := render()
 	a.tgPace(chat)
-	if err := a.tgPost("sendMessage", map[string]any{"chat_id": chat, "disable_notification": true}, sent, &msg); err != nil || msg.ID == 0 {
+	if err := a.tgPost("sendMessage", map[string]any{"chat_id": chat, "disable_notification": true, "reply_markup": tgStopKeys}, sent, &msg); err != nil || msg.ID == 0 {
 		return func() {}
 	}
 	stop, finished := make(chan struct{}), make(chan struct{})
@@ -228,7 +232,7 @@ func (a *App) tgProgress(chat int64, r *Run) (done func()) {
 				continue
 			}
 			err := a.tg("editMessageText", map[string]any{"chat_id": chat, "message_id": msg.ID, "text": text, "parse_mode": "HTML",
-				"link_preview_options": map[string]any{"is_disabled": true}}, nil)
+				"link_preview_options": map[string]any{"is_disabled": true}, "reply_markup": tgStopKeys}, nil)
 			sent, notBefore = text, time.Now().Add(gap)
 			if te, ok := err.(*tgError); ok && te.Retry > 0 {
 				notBefore = time.Now().Add(time.Duration(te.Retry+1) * time.Second)
@@ -276,11 +280,12 @@ func (a *App) tgProgress(chat int64, r *Run) (done func()) {
 	}
 }
 
-// Telegram access is an allow-list: unknown chats are parked as "pending" until approved in the web UI.
+// Telegram access is an allow-list: unknown chats are parked as "pending" until approved, on the web page or
+// with the buttons an approved chat is sent (see tgKnock).
 func (a *App) tgAllowed() map[string]string {
 	m := map[string]string{}
 	json.Unmarshal([]byte(a.setting("tg_allowed", "{}")), &m)
-	for _, id := range a.cfg.TelegramAllowed {
+	for _, id := range a.conf().TelegramAllowed {
 		m[strconv.FormatInt(id, 10)] = "config.json"
 	}
 	return m
@@ -312,36 +317,16 @@ func (a *App) telegramLoop(ctx context.Context, token string) {
 	}
 	note("@"+me.Username, "")
 	// the commands appear in Telegram's menu button, so nobody has to remember them
-	tgCall(ctx, token, "setMyCommands", map[string]any{"commands": []map[string]string{
-		{"command": "new", "description": "Start a fresh conversation"},
-		{"command": "stop", "description": "Stop the task that is running"},
-		{"command": "stats", "description": "Today's usage"}}}, nil)
+	var menu []map[string]string
+	for _, c := range tgCommands {
+		menu = append(menu, map[string]string{"command": c.name, "description": c.menu})
+	}
+	tgCall(ctx, token, "setMyCommands", map[string]any{"commands": menu}, nil)
 	log.Printf("telegram bot @%s is polling", me.Username)
 	offset, _ := strconv.ParseInt(a.setting("tg_offset", "0"), 10, 64)
 	for {
-		var ups []struct {
-			UpdateID int64 `json:"update_id"`
-			Message  *struct {
-				Text    string `json:"text"`
-				Caption string `json:"caption"`
-				Photo   []struct {
-					FileID string `json:"file_id"`
-				} `json:"photo"`
-				Document  *tgMedia `json:"document"`
-				Voice     *tgMedia `json:"voice"`
-				Audio     *tgMedia `json:"audio"`
-				Video     *tgMedia `json:"video"`
-				VideoNote *tgMedia `json:"video_note"`
-				Chat      struct {
-					ID int64 `json:"id"`
-				} `json:"chat"`
-				From struct {
-					Username  string `json:"username"`
-					FirstName string `json:"first_name"`
-				} `json:"from"`
-			} `json:"message"`
-		}
-		err := tgCall(ctx, token, "getUpdates", map[string]any{"offset": offset, "timeout": 50, "allowed_updates": []string{"message"}}, &ups)
+		var ups []tgUpdate
+		err := tgCall(ctx, token, "getUpdates", map[string]any{"offset": offset, "timeout": 50, "allowed_updates": []string{"message", "callback_query"}}, &ups)
 		if ctx.Err() != nil {
 			return // the token was changed or removed
 		}
@@ -355,47 +340,7 @@ func (a *App) telegramLoop(ctx context.Context, token string) {
 		for _, u := range ups {
 			offset = u.UpdateID + 1
 			a.setSetting("tg_offset", strconv.FormatInt(offset, 10))
-			if u.Message == nil {
-				continue
-			}
-			m := u.Message
-			// collect whatever media the message carries: (file id, name, mime)
-			var media [][3]string
-			if n := len(m.Photo); n > 0 {
-				media = append(media, [3]string{m.Photo[n-1].FileID, "photo.jpg", "image/jpeg"})
-			}
-			for _, x := range []struct {
-				f    *tgMedia
-				name string
-				mime string
-			}{{m.Document, "", ""}, {m.Voice, "voice.oga", "audio/ogg"}, {m.Audio, "audio.mp3", "audio/mpeg"}, {m.Video, "video.mp4", "video/mp4"}, {m.VideoNote, "video_note.mp4", "video/mp4"}} {
-				if x.f == nil {
-					continue
-				}
-				name, mt := x.f.FileName, x.f.MimeType
-				if name == "" {
-					name = x.name
-				}
-				if mt == "" {
-					mt = x.mime
-				}
-				media = append(media, [3]string{x.f.FileID, name, mt})
-			}
-			text := strings.TrimSpace(m.Text + m.Caption)
-			if text == "" && len(media) == 0 {
-				continue
-			}
-			chat := m.Chat.ID
-			key := strconv.FormatInt(chat, 10)
-			if _, ok := a.tgAllowed()[key]; !ok {
-				p := a.tgPending()
-				p[key] = strings.TrimSpace(u.Message.From.FirstName + " @" + u.Message.From.Username)
-				b, _ := json.Marshal(p)
-				a.setSetting("tg_pending", string(b))
-				a.tgSend(chat, "This chat is not authorized yet. Open the agent's web page → Settings → Telegram and approve chat "+key+".")
-				continue
-			}
-			go a.tgHandle(chat, text, media)
+			a.tgIncoming(u)
 		}
 	}
 }
@@ -407,49 +352,31 @@ type tgMedia struct {
 	MimeType string `json:"mime_type"`
 }
 
-func (a *App) tgHandle(chat int64, text string, media [][3]string) {
+// tgHandle gives one message (its words and its files) to the agent and brings the answer back to the chat.
+func (a *App) tgHandle(chat int64, text string, media []tgFile) {
 	var atts []int64
 	spoken := false // the user sent a voice message: the answer is spoken as well as written
 	for _, m := range media {
-		att, err := a.tgDownload(m[0], m[1], m[2])
+		att, err := a.tgDownload(m.ID, m.Name, m.Mime)
 		if err != nil {
 			log.Print(err)
+			if m.Extra {
+				continue
+			}
 			a.tgSend(chat, "I could not download that file from Telegram (files over 20 MB cannot be fetched by bots).")
 			return
 		}
 		if err := a.accepts(att); err != nil {
 			os.Remove(att.Path)
 			a.db.Exec(`DELETE FROM attachments WHERE id=?`, att.ID)
+			if m.Extra {
+				continue
+			}
 			a.tgSend(chat, err.Error()+".")
 			return
 		}
 		atts = append(atts, att.ID)
 		spoken = spoken || fileKind(att.Mime, att.Name) == "audio"
-	}
-	switch text {
-	case "/start":
-		a.tgSend(chat, "Hi! I'm ready. Send me a message.\n\n/new starts a fresh conversation\n/stop stops the task that is running\n/code in front of a message runs that one task in coding mode (larger context, more turns)\n/stats shows today's usage")
-		return
-	case "/stop":
-		if v, ok := a.tgRuns.Load(chat); ok && v.(*Run).stream != nil {
-			v.(*Run).stream.cancel()
-			a.tgSend(chat, "Stopping.")
-		} else {
-			a.tgSend(chat, "Nothing is running.")
-		}
-		return
-	case "/new":
-		a.newConversation("telegram")
-		a.tgSend(chat, "New conversation, here and on the web page. I start without the last messages; my memory is still there.")
-		return
-	case "/stats":
-		s := a.q(`SELECT COUNT(*) n, COALESCE(SUM(prompt_tokens),0) pt, COALESCE(SUM(completion_tokens),0) ct, COALESCE(SUM(tool_calls),0) tc
-			FROM runs WHERE channel!='mindwire' AND started_at >= ?`, time.Now().UTC().Format("2006-01-02"))[0]
-		var nodes, edges int
-		a.db.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&nodes)
-		a.db.QueryRow(`SELECT COUNT(*) FROM edges`).Scan(&edges)
-		a.tgSend(chat, fmt.Sprintf("Today (UTC): %v prompts, %v tokens in, %v tokens out, %v tool calls.\nMemory: %d nodes, %d connections.", s["n"], s["pt"], s["ct"], s["tc"], nodes, edges))
-		return
 	}
 	if text == "" && len(atts) == 0 {
 		return

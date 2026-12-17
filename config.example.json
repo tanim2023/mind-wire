@@ -27,5 +27,5 @@
   "history_keep_days": 30,
   "backup_keep": 7,
   "whisper_model": "small",
-  "graph_search_min": 20000
+  "exact_search_max": 20000
 }

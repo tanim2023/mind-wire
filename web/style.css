@@ -725,11 +725,20 @@ table.runs td.st { width:14px; padding-right:0; }
 .secnav a { padding:7px 12px; border-radius:9px; color:var(--text-2); font-size:13px; text-decoration:none; border-left:2px solid transparent; transition:background .15s, color .15s; }
 .secnav a:hover { color:var(--text); background:var(--surface-2); text-decoration:none; }
 .secnav a.on { color:var(--text); font-weight:600; background:var(--accent-soft); border-left-color:var(--accent); border-radius:0 9px 9px 0; }
-.secbody { min-width:0; }
+.secnav a { display:flex; align-items:center; gap:8px; } .secnav a > span:first-child { flex:1; }
+.secitem { display:flex; flex-direction:column; gap:2px; }
+.secgrp { margin:14px 0 2px 14px; font-size:10.5px; font-weight:650; letter-spacing:.08em; text-transform:uppercase; color:var(--text-3, var(--text-2)); opacity:.8; }
+.secmark { min-width:18px; height:18px; padding:0 5px; border-radius:999px; background:var(--accent); color:#fff; font-size:11px; font-weight:650; line-height:18px; text-align:center; }
+.secbody { min-width:0; } .secbody > .card, .secbody > div > .card { margin-top:0; }
+.secbody .sub, .secbody .small { overflow-wrap:anywhere; }
+table.cmds { width:auto; } table.cmds td { padding:5px 14px 5px 0; border:0; vertical-align:top; } table.cmds td:first-child { white-space:nowrap; }
 @media (max-width:1000px) {
   .page.settings { display:block; }
-  .secnav { position:static; flex-direction:row; overflow-x:auto; gap:4px; margin-bottom:12px; padding:0 0 4px; scrollbar-width:none; }
-  .secnav a { white-space:nowrap; border-left:0; border-radius:999px; } .secnav a.on { border-radius:999px; }
+  .page.settings { padding-top:0; }
+  .secnav { position:sticky; top:56px; z-index:5; flex-direction:row; overflow-x:auto; gap:6px; margin:0 -20px 14px; padding:10px 20px; scrollbar-width:none; background:var(--glass); backdrop-filter:blur(12px); border-bottom:1px solid var(--border); }
+  .secnav::-webkit-scrollbar { display:none; }
+  .secitem { flex-direction:row; flex:none; } .secgrp { display:none; }
+  .secnav a { white-space:nowrap; border-left:0; border-radius:999px; background:var(--surface-2); } .secnav a.on { border-radius:999px; }
 }
 table.health td { overflow-wrap:anywhere; }   /* long paths wrap instead of running out of the card */
 

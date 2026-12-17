@@ -426,7 +426,7 @@ func (a *App) say(ctx context.Context, text, voice, want string) (Attachment, er
 	if want == "" {
 		want = "mp3"
 	}
-	dir := filepath.Join(a.cfg.DataDir, "speech")
+	dir := filepath.Join(a.conf().DataDir, "speech")
 	os.MkdirAll(dir, 0o755)
 	sum := sha1.Sum([]byte(u.Conn.BaseURL + "\n" + u.Model + "\n" + voice + "|" + u.Def.Voice + "\n" + want + "\n" + text))
 	key := filepath.Join(dir, hex.EncodeToString(sum[:10]))
@@ -489,7 +489,7 @@ func (a *App) speak(ctx context.Context, text, voice, name string) (string, erro
 	if name == "" {
 		name = "speech-" + time.Now().Format("150405")
 	}
-	dir := filepath.Join(a.cfg.Workspace, "outbox")
+	dir := filepath.Join(a.conf().Workspace, "outbox")
 	os.MkdirAll(dir, 0o755)
 	if err := os.WriteFile(filepath.Join(dir, name+au.Ext), au.Data, 0o644); err != nil {
 		return "", err

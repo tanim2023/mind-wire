@@ -1,5 +1,5 @@
 @echo off
-rem Builds Mind-wire from PowerShell or cmd: runs build.sh with Git Bash.  Usage: build   or   build plain
+rem Builds Mind-wire from PowerShell or cmd: runs build.sh with Git Bash.  Usage: build
 setlocal
 set "SH=%ProgramFiles%\Git\bin\bash.exe"
 if not exist "%SH%" set "SH=%ProgramFiles(x86)%\Git\bin\bash.exe"

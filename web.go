@@ -80,7 +80,8 @@ func pathID(r *http.Request) int64 {
 	return id
 }
 
-func (a *App) serveWeb(ln net.Listener) error {
+// serveWeb builds the routes and starts answering on the listener. The address can change later (relisten).
+func (a *App) serveWeb(ln net.Listener) {
 	mux := http.NewServeMux()
 	sub, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))
@@ -273,14 +274,14 @@ func (a *App) serveWeb(ln net.Listener) error {
 	})
 	mux.HandleFunc("GET /api/backups", func(w http.ResponseWriter, r *http.Request) {
 		out := []map[string]any{}
-		files, _ := filepath.Glob(filepath.Join(a.cfg.DataDir, "backups", "*"))
+		files, _ := filepath.Glob(filepath.Join(a.conf().DataDir, "backups", "*"))
 		for i := len(files) - 1; i >= 0; i-- {
 			if info, err := os.Stat(files[i]); err == nil {
 				out = append(out, map[string]any{"name": filepath.Base(files[i]), "size": info.Size(), "time": info.ModTime().UTC().Format(tsLayout)})
 			}
 		}
-		dir, _ := filepath.Abs(filepath.Join(a.cfg.DataDir, "backups"))
-		writeJSON(w, map[string]any{"dir": dir, "keep": a.cfg.BackupKeep, "files": out})
+		dir, _ := filepath.Abs(filepath.Join(a.conf().DataDir, "backups"))
+		writeJSON(w, map[string]any{"dir": dir, "keep": a.conf().BackupKeep, "files": out})
 	})
 	mux.HandleFunc("POST /api/backup", func(w http.ResponseWriter, r *http.Request) {
 		f, err := a.backup()
@@ -326,9 +327,9 @@ func (a *App) serveWeb(ln net.Listener) error {
 			FROM messages WHERE run_id=? ORDER BY id`, pathID(r))})
 	})
 	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.stats()) })
-	// one read-only Cypher statement against the graph index; the agent reaches it from its shell
+	// one read-only SQL statement over the memory graph; the agent reaches it from its shell
 	graphQuery := func(w http.ResponseWriter, r *http.Request) {
-		out, err := a.mem.Cypher(r.Context(), r.URL.Query().Get("q"))
+		out, err := a.mem.Query(r.Context(), r.URL.Query().Get("q"))
 		if err != nil {
 			http.Error(w, "error: "+err.Error(), 400)
 			return
@@ -370,7 +371,7 @@ func (a *App) serveWeb(ln net.Listener) error {
 		if kind != "" {
 			where, args = "kind=?", []any{kind}
 		}
-		sel := `SELECT id, kind, title, substr(body,1,300) body, status, version, updated_at, created_by, review FROM nodes`
+		sel := `SELECT id, kind, title, CASE WHEN summary != '' AND length(body) > 300 THEN summary ELSE substr(body,1,300) END body, status, version, updated_at, created_by, review FROM nodes`
 		if paging {
 			res := a.paged(page, size, sel, where, "updated_at DESC, id DESC", args...)
 			res["kinds"] = a.memKinds()
@@ -381,7 +382,7 @@ func (a *App) serveWeb(ln net.Listener) error {
 	})
 	mux.HandleFunc("GET /api/node/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := pathID(r)
-		nodes := a.q(`SELECT id, kind, title, body, status, meta, version, source_msg_id, created_by, review, created_at, updated_at,
+		nodes := a.q(`SELECT id, kind, title, body, summary, status, meta, version, source_msg_id, created_by, review, created_at, updated_at,
 			recalls, last_recalled, helped, misled FROM nodes WHERE id=?`, id)
 		if len(nodes) > 0 {
 			_, approved := a.kinds()[fmt.Sprint(nodes[0]["kind"])]
@@ -394,12 +395,12 @@ func (a *App) serveWeb(ln net.Listener) error {
 		writeJSON(w, map[string]any{"node": nodes[0],
 			"edges": a.q(`SELECT e.src, e.dst, e.rel, e.created_by, n.id other_id, n.kind other_kind, n.title other_title, n.status other_status
 				FROM edges e JOIN nodes n ON n.id = CASE WHEN e.src=?1 THEN e.dst ELSE e.src END WHERE e.src=?1 OR e.dst=?1`, id),
-			"history": a.q(`SELECT version, title, body, status, reason, changed_by, changed_at FROM node_history WHERE node_id=? ORDER BY version DESC`, id),
+			"history": a.q(`SELECT version, title, body, summary, status, reason, changed_by, changed_at FROM node_history WHERE node_id=? ORDER BY version DESC`, id),
 			"source":  a.q(`SELECT id, role, substr(content,1,1500) content, created_at FROM messages WHERE id=?`, nodes[0]["source_msg_id"])})
 	})
 	mux.HandleFunc("POST /api/node/{id}", func(w http.ResponseWriter, r *http.Request) {
 		m := readJSON(r)
-		edit := NodeEdit{Title: sArg(m, "title"), Body: sArg(m, "body"), Kind: sArg(m, "kind"), Status: sArg(m, "status")}
+		edit := NodeEdit{Title: sArg(m, "title"), Body: sArg(m, "body"), Summary: sArg(m, "summary"), Kind: sArg(m, "kind"), Status: sArg(m, "status")}
 		if err := a.mem.Update(r.Context(), pathID(r), edit, "edited in web UI", "user"); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
@@ -409,7 +410,7 @@ func (a *App) serveWeb(ln net.Listener) error {
 	})
 	mux.HandleFunc("POST /api/node", func(w http.ResponseWriter, r *http.Request) {
 		m := readJSON(r)
-		id, _, err := a.mem.Add(r.Context(), sArg(m, "kind"), sArg(m, "title"), sArg(m, "body"), "", 0, "user")
+		id, _, err := a.mem.AddNode(r.Context(), NewNode{Kind: sArg(m, "kind"), Title: sArg(m, "title"), Body: sArg(m, "body"), Summary: sArg(m, "summary"), By: "user"})
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
@@ -422,8 +423,9 @@ func (a *App) serveWeb(ln net.Listener) error {
 	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
 			"extra_instructions": a.setting("extra_instructions", ""), "mindwire_enabled": a.setting("mindwire_enabled", "1") == "1",
-			"telegram_on": a.tgToken() != "", "tg_allowed": a.tgAllowed(), "tg_pending": a.tgPending(), "workspace": a.cfg.Workspace,
-			"tg_bot": a.tgStatus("bot"), "tg_error": a.tgStatus("err"), "tg_from_config": a.setting("tg_token", "") == "" && a.cfg.TelegramToken != "",
+			"telegram_on": a.tgToken() != "", "tg_allowed": a.tgAllowed(), "tg_pending": a.tgPending(), "workspace": a.conf().Workspace,
+			"tg_bot": a.tgStatus("bot"), "tg_error": a.tgStatus("err"), "tg_from_config": a.setting("tg_token", "") == "" && a.conf().TelegramToken != "",
+			"tg_commands": tgHelpLines(),
 		})
 	})
 	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
@@ -537,8 +539,6 @@ func (a *App) serveWeb(ln net.Listener) error {
 	mux.HandleFunc("POST /api/telegram", func(w http.ResponseWriter, r *http.Request) {
 		m := readJSON(r)
 		chat, action := sArg(m, "chat"), sArg(m, "action")
-		allowed, pending := map[string]string{}, a.tgPending()
-		json.Unmarshal([]byte(a.setting("tg_allowed", "{}")), &allowed)
 		switch action {
 		case "token": // save a new bot token after Telegram confirmed it, then connect with it
 			tok := strings.TrimSpace(sArg(m, "token"))
@@ -575,22 +575,15 @@ func (a *App) serveWeb(ln net.Listener) error {
 				http.Error(w, "A chat id is a number, for example 123456789.", 400)
 				return
 			}
-			allowed[chat] = "added by hand"
-			delete(pending, chat)
+			a.tgAccess("add", chat)
 		case "approve":
-			allowed[chat] = pending[chat]
-			delete(pending, chat)
+			a.tgAccess("approve", chat)
 			if id, err := strconv.ParseInt(chat, 10, 64); err == nil {
-				go a.tgSend(id, "Approved. You can talk to me now.")
+				go a.tgSay(id, "Approved. You can talk to me now. /help shows what I can do.", nil)
 			}
 		case "remove":
-			delete(allowed, chat)
-			delete(pending, chat)
+			a.tgAccess("remove", chat)
 		}
-		b1, _ := json.Marshal(allowed)
-		b2, _ := json.Marshal(pending)
-		a.setSetting("tg_allowed", string(b1))
-		a.setSetting("tg_pending", string(b2))
 		writeJSON(w, map[string]any{"ok": true})
 	})
 
@@ -600,8 +593,9 @@ func (a *App) serveWeb(ln net.Listener) error {
 	})
 	mux.HandleFunc("POST /v1/chat/completions", a.openAIChat)
 
-	a.srv = &http.Server{Handler: a.guard(a.auth(mux)), ReadHeaderTimeout: 20 * time.Second}
-	return a.srv.Serve(ln)
+	a.confRoutes(mux)
+	a.handler = a.guard(a.auth(mux))
+	a.serve(ln)
 }
 
 // runMemory is the small picture of one run's memory: what was recalled into its starting context, what the
@@ -620,8 +614,15 @@ func (a *App) runMemory(id int64) map[string]any {
 	}
 	touched := map[string]string{}
 	json.Unmarshal([]byte(memJSON), &touched)
+	looked := map[int64]bool{} // in the starting context and looked up again: keeps its colour, gets a ring
 	for s, h := range touched {
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil && (h != "found" || how[n] == "") {
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			continue
+		}
+		if h == "found" && how[n] == "recalled" {
+			looked[n] = true
+		} else if h != "found" || how[n] == "" {
 			how[n] = h
 		}
 	}
@@ -636,6 +637,7 @@ func (a *App) runMemory(id int64) map[string]any {
 	nodes := a.q(`SELECT id, kind, title, substr(body,1,160) body, status, created_by FROM nodes WHERE id IN (` + in + `) ORDER BY id`)
 	for _, n := range nodes {
 		n["how"] = how[n["id"].(int64)]
+		n["looked"] = looked[n["id"].(int64)]
 	}
 	out["nodes"] = nodes
 	out["edges"] = a.q(`SELECT src, dst, rel, created_by FROM edges WHERE src IN (` + in + `) AND dst IN (` + in + `)`)
@@ -647,9 +649,8 @@ func isLoopback(h string) bool { return h == "localhost" || h == "127.0.0.1" || 
 // guard stops other websites from driving the agent through the user's browser. The agent can run shell commands,
 // so a request only counts when it comes from this page itself (or from a non-browser client such as an API script).
 func (a *App) guard(next http.Handler) http.Handler {
-	lh, _, _ := net.SplitHostPort(a.cfg.Listen)
-	local := isLoopback(lh)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		local := a.localOnly() // asked each time: the Settings page can open the agent to the network while it runs
 		host := r.Host
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
@@ -765,16 +766,16 @@ func (a *App) health(ctx context.Context) []map[string]any {
 	} else {
 		add("Python (uv)", "ok", p)
 	}
-	probe := filepath.Join(a.cfg.DataDir, ".write-test")
+	probe := filepath.Join(a.conf().DataDir, ".write-test")
 	if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
-		add("Data folder", "bad", a.cfg.DataDir+" is not writable: "+err.Error())
+		add("Data folder", "bad", a.conf().DataDir+" is not writable: "+err.Error())
 	} else {
 		os.Remove(probe)
-		add("Data folder", "ok", a.cfg.DataDir)
+		add("Data folder", "ok", a.conf().DataDir)
 	}
-	gs, gd := a.mem.graphState()
-	add("Graph index", gs, gd)
-	if lh, _, _ := net.SplitHostPort(a.cfg.Listen); !a.hasPassword() && !isLoopback(lh) {
+	vs, vd := a.mem.vecState()
+	add("Vector search", vs, vd)
+	if lh, _, _ := net.SplitHostPort(a.conf().Listen); !a.hasPassword() && !isLoopback(lh) {
 		add("Web access", "warn", "The web page is reachable from other machines and has no password. Set one in Settings → Sign-in.")
 	}
 	return out

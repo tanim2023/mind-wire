@@ -104,7 +104,9 @@ func hashPass(pw, saltHex string) string {
 	return hex.EncodeToString(k)
 }
 
-func (a *App) hasPassword() bool { return a.setting("web_pass", "") != "" || a.cfg.WebPassword != "" }
+func (a *App) hasPassword() bool {
+	return a.setting("web_pass", "") != "" || a.conf().WebPassword != ""
+}
 
 func (a *App) checkPassword(pw string) bool {
 	if pw == "" {
@@ -113,7 +115,7 @@ func (a *App) checkPassword(pw string) bool {
 	if salt, hash, ok := strings.Cut(a.setting("web_pass", ""), ":"); ok {
 		return subtle.ConstantTimeCompare([]byte(hashPass(pw, salt)), []byte(hash)) == 1
 	}
-	return a.cfg.WebPassword != "" && subtle.ConstantTimeCompare([]byte(pw), []byte(a.cfg.WebPassword)) == 1
+	return a.conf().WebPassword != "" && subtle.ConstantTimeCompare([]byte(pw), []byte(a.conf().WebPassword)) == 1
 }
 
 func (a *App) sessionSecret() []byte {
@@ -195,7 +197,7 @@ func (a *App) authRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/auth", func(w http.ResponseWriter, r *http.Request) {
 		set := a.hasPassword()
 		writeJSON(w, map[string]any{"password_set": set, "signed_in": !set || a.signedIn(r),
-			"from_config": a.setting("web_pass", "") == "" && a.cfg.WebPassword != ""})
+			"from_config": a.setting("web_pass", "") == "" && a.conf().WebPassword != ""})
 	})
 	mux.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
 		ip := clientIP(r)
@@ -236,7 +238,7 @@ func (a *App) authRoutes(mux *http.ServeMux) {
 			}
 		}
 		if next == "" {
-			if !a.localOnly() && a.cfg.WebPassword == "" {
+			if !a.localOnly() && a.conf().WebPassword == "" {
 				http.Error(w, "The page is open to other machines, so it must keep a password. Change it instead of removing it.", 400)
 				return
 			}
@@ -256,6 +258,6 @@ func (a *App) authRoutes(mux *http.ServeMux) {
 
 // localOnly says whether the page listens on this machine only.
 func (a *App) localOnly() bool {
-	lh, _, _ := net.SplitHostPort(a.cfg.Listen)
+	lh, _, _ := net.SplitHostPort(a.conf().Listen)
 	return isLoopback(lh)
 }
