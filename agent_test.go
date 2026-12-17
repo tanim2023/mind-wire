@@ -566,3 +566,46 @@ func TestCodingMode(t *testing.T) {
 		t.Errorf("normal limits: %d %d %d", a.contextTokens(off), a.maxSteps(off), a.tokenBudget(off))
 	}
 }
+
+func TestWalkFollowsOneRelation(t *testing.T) {
+	a := newTestApp(t, nil)
+	ctx := context.Background()
+	add := func(kind, title, body string) int64 {
+		id, _, err := a.mem.Add(ctx, kind, title, body, "", 0, "agent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	p := add("person", "Rui fixes bicycles", "He runs a repair shop near the river.")
+	shop := add("project", "The repair shop", "A small shop with two benches.")
+	city := add("fact", "Rui grew up in Porto", "He moved south ten years ago.")
+	a.mem.Link(p, shop, "runs", "agent")
+	a.mem.Link(p, city, "born_in", "agent")
+
+	def := a.tools["search_memory"]
+	var schema struct {
+		Properties map[string]any `json:"properties"`
+	}
+	if err := json.Unmarshal([]byte(def.Params), &schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := schema.Properties["relation"]; !ok {
+		t.Error("search_memory does not tell the model about relation")
+	}
+
+	r := a.startRun("web", "who is Rui", "agent")
+	walk := func(rel string) string {
+		out, err := def.Fn(ctx, a, r, map[string]any{"node_ids": []any{float64(p)}, "depth": float64(1), "relation": rel})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if out := walk("runs"); !strings.Contains(out, "The repair shop") || strings.Contains(out, "[hop 1] #"+fmt.Sprint(city)) {
+		t.Errorf("relation runs should reach only the shop:\n%s", out)
+	}
+	if out := walk(""); !strings.Contains(out, "[hop 1] #"+fmt.Sprint(shop)) || !strings.Contains(out, "[hop 1] #"+fmt.Sprint(city)) {
+		t.Errorf("no relation should reach both:\n%s", out)
+	}
+}
