@@ -5,7 +5,7 @@ function md(src) {
   const blocks = [], codes = [];
   const link = (url, text) => '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + text + '</a>';
   let s = esc(src).replace(/```([\w+#.-]*)\n?([\s\S]*?)(?:```|$)/g, (m, lang, c) => {
-    blocks.push('<div class="code">' + (lang ? '<span class="lang">' + lang + '</span>' : '') + '<button class="ccopy" type="button" title="Copy the code">copy</button><pre><code>' + c.replace(/\n$/, '') + '</code></pre></div>');
+    blocks.push('<div class="code">' + (lang ? '<span class="lang">' + lang + '</span>' : '') + '<button class="ccopy" type="button" aria-label="Copy the code" data-tip="Copy the code"><svg viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg><span>copy</span></button><pre><code>' + codeHl(unesc(c.replace(/\n$/, '')), lang) + '</code></pre></div>');
     return '\n\u0000' + (blocks.length - 1) + '\u0000\n';
   });
   // inline code is set aside, so nothing inside it turns into bold, italics or links
@@ -40,6 +40,79 @@ function md(src) {
   return out.join('').replace(/\u0001(\d+)\u0001/g, (m, i) => codes[+i]);
 }
 
+function unesc(s) { return s.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'); }
+
+// ---- code blocks with soft colours: one small tokenizer for all languages, not a grammar per language ----
+// It knows comments, strings, numbers, keywords and function calls, which is most of what makes code readable.
+// Every piece is HTML-escaped, so the result is safe to insert.
+const HL_KW = new Set(`abstract and as assert async await break case catch chan class const continue def default defer del delete
+  do done elif else elsif end enum esac except export extends false fi final finally fn for foreach from func function go goto if
+  impl implements import in instanceof interface is lambda let local loop map match mod module mut namespace new nil none not null
+  of or package pass private protected pub public raise range readonly return select self static struct super switch then this
+  throw throws trait true try type typeof undefined unless until use using var void when where while with yield True False None
+  echo export`.split(/\s+/));
+const HL_SQL = new Set(`select from where and or not insert into values update set delete create table index view drop alter add
+  join left right inner outer full on group by order having limit offset as distinct union all case when then else end is null
+  like in exists between primary key foreign references default with returning count sum avg min max asc desc`.split(/\s+/));
+const HL_HASH = /^(py|python|sh|bash|shell|zsh|console|yaml|yml|toml|rb|ruby|r|perl|pl|ps1|powershell|pwsh|make|makefile|dockerfile|conf|ini|nginx|elixir|ex|nim|coffee)$/;
+const HL_PLAIN = /^(text|txt|plain|plaintext|log|output|out)$/;
+function codeHl(src, lang) {
+  lang = (lang || '').toLowerCase();
+  if (HL_PLAIN.test(lang) || src.length > 60000) return esc(src);
+  if (lang === 'diff' || lang === 'patch') {
+    return src.split('\n').map(l => {
+      const c = /^(\+\+\+|---)/.test(l) ? 't-c' : l[0] === '+' ? 't-add' : l[0] === '-' ? 't-del' : l.startsWith('@@') ? 't-k' : '';
+      return c ? '<span class="' + c + '">' + esc(l) + '</span>' : esc(l);
+    }).join('\n');
+  }
+  if (lang === 'json' || lang === 'jsonc') return hl(src);
+  const hash = HL_HASH.test(lang), sql = /^(sql|sqlite|postgres|psql|mysql|plsql)$/.test(lang);
+  const markup = /^(html|xml|svg|vue|svelte|xhtml)$/.test(lang), css = /^(css|scss|sass|less)$/.test(lang);
+  const shell = /^(sh|bash|shell|zsh|console|ps1|powershell|pwsh)$/.test(lang);
+  const parts = [
+    String.raw`(?<c>` + [
+      markup && String.raw`<!--[\s\S]*?(?:-->|$)`,
+      !hash && String.raw`\/\*[\s\S]*?(?:\*\/|$)`,
+      !hash && !css && !markup && String.raw`\/\/.*`,
+      hash && String.raw`#.*`,
+      !lang && String.raw`^[ \t]*#(?=[ \t!]|$).*`,           // unknown language: "# comment" at the start of a line
+      (sql || /^(lua|haskell|hs|elm)$/.test(lang)) && String.raw`--.*`,
+    ].filter(Boolean).join('|') + ')',
+    String.raw`(?<s>"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\x60(?:\\.|[^\x60\\])*\x60)`,
+    markup && String.raw`(?<tag><\/?[A-Za-z][\w:.-]*|\/?>)`,
+    css && String.raw`(?<n2>#[\da-fA-F]{3,8}\b)`,
+    shell && String.raw`(?<v>\$\{?[A-Za-z_]\w*\}?|\$\d)`,
+    String.raw`(?<n>\b(?:0[xX][\da-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)\b)`,
+    String.raw`(?<id>[A-Za-z_$@][\w$]*)`,
+  ].filter(Boolean);
+  const re = new RegExp(parts.join('|'), 'gm');
+  const span = (cls, t) => '<span class="' + cls + '">' + esc(t) + '</span>';
+  let out = '', at = 0, m;
+  while ((m = re.exec(src))) {
+    if (!m[0]) { re.lastIndex++; continue; }
+    out += esc(src.slice(at, m.index));
+    at = m.index + m[0].length;
+    const g = m.groups, t = m[0];
+    if (g.c) out += span('t-c', t);
+    else if (g.s) out += span('t-s', t);
+    else if (g.tag) out += span('t-k', t);
+    else if (g.n || g.n2) out += span('t-n', t);
+    else if (g.v) out += span('t-v', t);
+    else if (g.id) {
+      const next = src.slice(at).match(/^\s*(.)/);
+      if (sql ? HL_SQL.has(t.toLowerCase()) : HL_KW.has(t)) out += span('t-k', t);
+      else if (t[0] === '@') out += span('t-v', t);                       // decorators and annotations
+      else if (markup && next && next[1] === '=') out += span('t-a', t);   // attribute names
+      else if (css && next && next[1] === ':' && !/^\s*:\s*:/.test(src.slice(at))) out += span('t-a', t); // property names
+      else if (next && next[1] === '(') out += span('t-f', t);
+      else if (/^[A-Z][a-z]\w*$/.test(t) && lang && !markup && !sql && !shell) out += span('t-t', t); // type and class names
+      else out += esc(t);
+    }
+    else out += esc(t);
+  }
+  return out + esc(src.slice(at));
+}
+
 // JSON with colours. Every piece is HTML-escaped, so the result is safe to insert.
 function hl(src) {
   return (src || '').replace(/("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[^"\dtfn-]+|[\s\S]/g, (m, str, colon, kw) =>
@@ -56,11 +129,57 @@ let player = null;       // the answer being read aloud
 let sayQueue = [], sayGen = 0; // what is waiting to be read, and a counter that a stop moves on
 const spoken = new Map(); // audio already made in this page, by message
 let W = null;            // the graph in the mind-wire window
+
+// Tooltips: the name of an icon button, a line on what it does, and its shortcut. One element for the whole page,
+// placed in fixed position so a bubble or a scrolling list cannot clip it. Written in plain DOM: it changes on every
+// hover and has no business in Alpine's reactivity. Elements opt in with data-tip, data-tip-sub and data-kbd.
+function tipInit() {
+  const tip = document.createElement('div');
+  tip.className = 'uitip'; tip.setAttribute('role', 'tooltip');
+  document.body.appendChild(tip);
+  let el = null, timer = 0, shownAt = 0;
+  const hide = () => { clearTimeout(timer); timer = 0; el = null; if (tip.classList.contains('on')) shownAt = Date.now(); tip.classList.remove('on'); };
+  const show = t => {
+    const name = t.getAttribute('data-tip');
+    if (!name || !t.isConnected || !t.offsetParent) return;
+    const sub = t.getAttribute('data-tip-sub'), kbd = t.getAttribute('data-kbd');
+    const b = document.createElement('b'); b.textContent = name;
+    if (kbd) { const k = document.createElement('kbd'); k.textContent = kbd; b.append(k); }
+    tip.replaceChildren(b);
+    if (sub) { const s = document.createElement('span'); s.textContent = sub; tip.append(s); }
+    const r = t.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight, gap = 8;
+    let top = r.top - h - gap, below = false;
+    if (top < 6) { top = r.bottom + gap; below = true; }
+    const left = Math.min(Math.max(6, r.left + r.width / 2 - w / 2), innerWidth - w - 6);
+    tip.style.transform = 'translate(' + Math.round(left) + 'px,' + Math.round(top) + 'px)';
+    tip.classList.toggle('below', below);
+    tip.classList.add('on');
+  };
+  // the first tooltip waits a moment; moving straight on to the next button shows its tooltip at once
+  const soon = t => { el = t; timer = setTimeout(() => show(t), Date.now() - shownAt < 600 ? 0 : 420); };
+  document.addEventListener('pointerover', e => {
+    if (e.pointerType === 'touch') return;
+    const t = e.target.closest && e.target.closest('[data-tip]');
+    if (t === el) return;
+    hide();
+    if (t) soon(t);
+  });
+  document.addEventListener('pointerout', e => { if (!e.relatedTarget) hide(); });
+  document.addEventListener('focusin', e => {
+    const t = e.target.closest && e.target.closest('[data-tip]');
+    hide();
+    if (t && t.matches(':focus-visible')) { el = t; show(t); }
+  });
+  document.addEventListener('focusout', hide);
+  for (const ev of ['pointerdown', 'keydown', 'wheel']) document.addEventListener(ev, hide, {passive: true});
+  addEventListener('scroll', hide, {passive: true, capture: true});
+  addEventListener('blur', hide);
+}
 let mwES = null, mwCloseTimer = 0, mwGraphTimer = 0, mwEnded = 0, mwQuiet = false, mwHow = new Map();
 
 function app() {
   return {
-    tab: 'Chat', memView: 'graph', actView: 'overview', health: null, chat: [], hist: {more: false, first: 0, busy: false}, draft: '', busy: 0, graphCount: 0, activity: [], mw: {active: false, text: ''},
+    tab: 'Chat', memView: 'graph', actView: 'overview', health: null, chat: [], hist: {more: false, past: false, start: 0, first: 0, busy: false}, draft: '', coding: false, terms: [], clock: Date.now(), busy: 0, graphCount: 0, graphTotal: 0, graphLoaded: false, graphStale: true, activity: [], mw: {active: false, text: ''},
     stats: null, period: 'today', runs: [], run: null, runFilter: '', mem: [], memQ: '', node: null,
     memPg: {page: 1, size: 50, total: 0, more: false, busy: false, q: ''}, memKind: '', memKinds: [], unseen: false, sec: 's-health',
     tabs: [
@@ -98,10 +217,14 @@ function app() {
       {name: 'xAI', hint: 'Grok. Needs an API key', url: 'https://api.x.ai/v1', key: true},
     ],
     ideas: [
-      {t: 'What do you know about me?', d: 'See what is in memory', p: 'What do you know about me? Give me a short overview.'},
-      {t: 'Tidy your memory', d: 'Audit it and fix what is out of order', p: 'Check your memories with an audit and fix what is out of order.'},
-      {t: 'Remind me…', d: 'Set a reminder in plain words', p: 'Remind me tomorrow at 9:00 to ', fill: true},
-      {t: 'What have you learned?', d: 'The skills picked up so far', p: 'Which skills have you learned so far? List them briefly.'},
+      {t: 'What do you know about me?', d: 'See what is in memory', p: 'What do you know about me? Give me a short overview.',
+        i: '<circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/>'},
+      {t: 'Tidy your memory', d: 'Audit it and fix what is out of order', p: 'Check your memories with an audit and fix what is out of order.',
+        i: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 16l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/>'},
+      {t: 'Remind me…', d: 'Set a reminder in plain words', p: 'Remind me tomorrow at 9:00 to ', fill: true,
+        i: '<path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9z"/><path d="M10 20a2 2 0 0 0 4 0"/>'},
+      {t: 'What have you learned?', d: 'The skills picked up so far', p: 'Which skills have you learned so far? List them briefly.',
+        i: '<path d="M3 9l9-5 9 5-9 5z"/><path d="M7 11.2V16c0 1.4 2.2 3 5 3s5-1.6 5-3v-4.8M21 9v5"/>'},
     ],
     get P() { return this.stats[this.period]; },
     get T() { return this.stats.today; },
@@ -181,6 +304,17 @@ function app() {
       if (tab !== this.tab || tab === 'Memory' || tab === 'Activity') this.go(tab);
     },
     clock(t) { const d = t ? new Date(t) : new Date(); return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); },
+    // A long user message shows only its opening until it is expanded: the first 400 characters, at most 8 lines.
+    // Returns null when the message is short enough to show whole.
+    clip(text) {
+      text = text || '';
+      if (text.length <= 600 && text.split('\n').length <= 12) return null;
+      let cut = text.slice(0, 400).split('\n').slice(0, 8).join('\n');
+      const sp = cut.lastIndexOf(' ');
+      if (sp > 300) cut = cut.slice(0, sp);
+      return cut.trimEnd() + '…';
+    },
+    moreText(text) { const c = this.clip(text); return c ? 'Show more · ' + (text.length - c.length + 1).toLocaleString() + ' more characters' : ''; },
     size(b) { return b > 1e6 ? (b / 1e6).toFixed(1) + ' MB' : Math.ceil(b / 1e3) + ' KB'; },
     repeatText(m) { return !m ? 'once' : m % 10080 === 0 ? 'every ' + (m / 10080 === 1 ? 'week' : m / 10080 + ' weeks') : m % 1440 === 0 ? 'every ' + (m / 1440 === 1 ? 'day' : m / 1440 + ' days') : m % 60 === 0 ? 'every ' + (m / 60 === 1 ? 'hour' : m / 60 + ' hours') : 'every ' + m + ' min'; },
     limits(s) { return (s.max_runs ? ' · ' + s.fired + ' of ' + s.max_runs + ' done' : '') + (s.until ? ' · until ' + this.when(s.until) : ''); },
@@ -224,6 +358,7 @@ function app() {
         document.title = (this.busy > 0 ? '● Working · ' : this.unseen ? '✓ Answer ready · ' : this.mw.active ? '◌ Re-thinking · ' : '') + 'Mind-wire';
       });
       document.addEventListener('visibilitychange', () => { if (!document.hidden) this.unseen = false; });
+      tipInit();
       document.addEventListener('click', e => {
         const b = e.target.closest && e.target.closest('.ccopy');
         if (b) { const c = b.parentElement.querySelector('code'); if (c) this.copy(c.textContent, b); }
@@ -232,13 +367,12 @@ function app() {
       G = new MindGraph(this.$refs.canvas, id => this.openNode(id), true);
       M = new MindGraph(this.$refs.mcanvas, id => this.openNode(id), true);
       W = new MindGraph(this.$refs.wcanvas, id => this.openNode(id), true);
-      this.loadGraph();
       this.$watch('tab', () => this.navMove()); this.navMove(); setTimeout(() => this.navMove(), 400); addEventListener('resize', () => this.navMove());
       setInterval(() => { if (this.busy) this.now = Date.now(); }, 1000);
       const hist = await this.api('/api/history'), h = hist.messages;
       this.fresh = hist.fresh;
       this.chat = this.histRows(hist);
-      this.hist = {more: hist.more, first: h.length ? h[0].id : 0, busy: false};
+      this.hist = {more: hist.more, past: hist.earlier, start: hist.start, first: h.length ? h[0].id : 0, busy: false};
       if (hist.running) {     // the page was reloaded while the agent works: follow that task again, from its start
         this.busy = hist.running.run;
         this.follow(this.addPending(hist.running.run, hist.running.channel), hist.running.run, null);
@@ -256,29 +390,45 @@ function app() {
     // ---------- history: the newest 10 messages are shown; 10 older ones load each time the top is reached ----------
     histRows(hist) {
       const filesOf = m => hist.files.filter(f => f.run_id === m.run_id && f.direction === (m.role === 'user' ? 'in' : 'out'));
-      return hist.messages.map(m => ({files: filesOf(m), key: 'm' + m.id, role: m.role, content: m.role === 'user' ? this.tidy(m.content, m.channel) : m.content, channel: m.channel, run_id: m.run_id, at: m.created_at,
-        pending: false, thinking: '', steps: [], ctx: [], stats: m.role === 'assistant' ? this.statLine(m) : ''}));
+      const starts = hist.starts || [], out = [];
+      let s = 0;
+      // a line where a conversation began; several starts with nothing between them are one line
+      const mark = c => { if (out.length && out[out.length - 1].role === 'mark') out.pop(); out.push(this.markRow(c)); };
+      for (const m of hist.messages) {
+        while (s < starts.length && starts[s].after_msg < m.id) mark(starts[s++]);
+        out.push({files: filesOf(m), key: 'm' + m.id, role: m.role, content: m.role === 'user' ? this.tidy(m.content, m.channel) : m.content, channel: m.channel, run_id: m.run_id, at: m.created_at,
+          pending: false, thinking: '', steps: [], ctx: [], stats: m.role === 'assistant' ? this.statLine(m) : ''});
+      }
+      while (s < starts.length) mark(starts[s++]);
+      return out;
     },
-    async loadOlder() {
-      if (!this.hist.more || this.hist.busy || !this.hist.first) return;
+    markRow(c) { return {key: 'c' + c.id, role: 'mark', channel: c.channel, started: c.at, content: '', steps: [], ctx: [], files: []}; },
+    markText(m) { return 'New conversation' + (m.channel === 'telegram' ? ' from Telegram' : '') + (m.started ? ' · ' + this.when(m.started) : ''); },
+    // Scrolling up loads the rest of this conversation. What came before it is loaded only by the button (btn).
+    async loadOlder(btn) {
+      const cross = !this.hist.more;
+      if (this.hist.busy || (cross && (!btn || !this.hist.past))) return;
       this.hist.busy = true;
       try {
-        const hist = await this.api('/api/history?before=' + this.hist.first);
+        const hist = await this.api('/api/history?before=' + (this.hist.first || this.hist.start + 1) + (cross ? '&cross=1' : ''));
         const f = this.$refs.feed, was = f.scrollHeight, top = f.scrollTop;
         this.chat.unshift(...this.histRows(hist));
-        this.hist.more = hist.more;
+        if (cross) this.hist.past = hist.more; else this.hist.more = hist.more;
         if (hist.messages.length) this.hist.first = hist.messages[0].id;
         this.$nextTick(() => { f.scrollTop = top + f.scrollHeight - was; });   // keep the message the user was reading in place
       } finally { this.hist.busy = false; }
     },
     feedScroll(e) { const f = e.target; if (f.scrollTop < 80) this.loadOlder(); this.away = f.scrollHeight - f.scrollTop - f.clientHeight > 320; },
 
-    // ---------- conversation: clear the window, or start without the last exchange ----------
-    async clearChat() { await this.api('/api/conversation', {action: 'clear'}); this.chat = []; this.hist = {more: false, first: 0, busy: false}; },
+    // ---------- conversation: an empty window, and the next message starts without the last exchange ----------
     async newChat() {
-      await this.api('/api/conversation', {action: 'new'});
-      this.chat = []; this.hist = {more: false, first: 0, busy: false}; this.fresh = true; this.side = {run: 0, nodes: [], edges: []}; M.setData([], []);
+      this.freshWindow((await this.api('/api/conversation', {})).start);
       this.$nextTick(() => this.$refs.draft.focus());
+    },
+    // the window of a conversation that has just begun, here or on Telegram: empty, with the earlier messages one button away
+    freshWindow(start) {
+      const had = this.chat.length > 0 || this.hist.more || this.hist.past;
+      this.chat = []; this.hist = {more: false, past: had, start, first: 0, busy: false}; this.fresh = true; this.side = {run: 0, nodes: [], edges: []}; M.setData([], []);
     },
     grow(t) { if (!t || !t.offsetParent) return; t.style.height = 'auto';   /* a hidden box measures 0: it keeps its height */ t.style.height = Math.min(t.scrollHeight, 200) + 'px'; },
 
@@ -404,12 +554,17 @@ function app() {
       const r = this.raw, blocks = this.rawBlocks().map(b => b.obj);
       return r && r.request ? {...r.request, messages: blocks} : {messages: blocks};
     },
+    // The graph is fetched only while it is on screen. Changes that arrive while it is hidden mark it out of date,
+    // and it is fetched again when it is next opened.
     async loadGraph() {
+      this.graphStale = false;
       const g = await this.api('/api/graph');
-      this.graphCount = g.nodes.length;
+      this.graphCount = g.nodes.length; this.graphTotal = g.total ?? g.nodes.length; this.graphLoaded = true;
       G.setData(g.nodes, g.edges);
     },
+    graphShown() { return this.tab === 'Memory' && this.memView === 'graph'; },
     graphSoon(fn) {            // many memory events arrive together: reload the graph once, then run the pulses
+      if (!this.graphShown()) { this.graphStale = true; return; }   // nobody would see the pulses either
       this._after = (this._after || []).concat(fn ? [fn] : []);
       clearTimeout(graphTimer);
       graphTimer = setTimeout(async () => { const fns = this._after; this._after = []; await this.loadGraph(); fns.forEach(f => f()); }, 250);
@@ -419,6 +574,8 @@ function app() {
     // ---------- live feed of everything the agent and mind-wire do ----------
     listen() {
       const es = new EventSource('/api/events');
+      es.onopen = () => this.loadTerms();   // also after a reconnect, when events may have been missed
+      setInterval(() => { if (this.terms.length) this.clock = Date.now(); }, 1000);
       es.onmessage = ev => {
         const e = JSON.parse(ev.data), mwr = e.channel === 'mindwire', who = mwr ? 'mindwire' : 'agent';
         switch (e.type) {
@@ -441,6 +598,10 @@ function app() {
               this.scroll();
             }
             break;
+          case 'conversation':      // started on Telegram or in another tab: this window empties too, unless a task is being shown in it
+            if (this.chat.some(c => c.pending)) { if (this.chat[this.chat.length - 1].role !== 'mark') this.chat.push(this.markRow(e)); }
+            else if (e.after_msg !== this.hist.start) this.freshWindow(e.after_msg);
+            break;
           case 'context':
             if (!mwr) { G.light((e.nodes || []).map(n => n.id)); this.act('agent', 'recalled ' + (e.nodes || []).length + ' memories for the new prompt'); this.sideSoon(e.run); }
             if (this.tab === 'Raw' && !mwr) this.rawSoon(e.run);
@@ -450,6 +611,7 @@ function app() {
             if (this.tab === 'Raw' && e.run === this.rawId) this.rawSoon(e.run);
             this.act(who, (mwr ? 'mind-wire ' : '') + (e.label ? e.label + ' (' + e.name + ')' : e.name) + (e.ok ? ' ✓ ' : ' ✗ failed ') + this.dur(e.ms));
             break;
+          case 'usage': this.creditSoon(); break;       // the agent is working: keep what is spent or left current
           case 'done':
             this.loadCredits(true);
             if (mwr) { this.mw = {active: false, text: ''}; this.act('mindwire', 'mind-wire: ' + (e.answer || '').slice(0, 220)); }
@@ -465,6 +627,9 @@ function app() {
             break;
           case 'schedule':
             if (this.tab === 'Tasks') this.loadSchedules();
+            break;
+          case 'terminals':
+            this.loadTerms();
             break;
         }
       };
@@ -488,6 +653,8 @@ function app() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); this.pal.open ? this.pal.open = false : this.palOpen(); }
       else if (e.key === '/' && !typing && !this.pal.open) { e.preventDefault(); this.go('Chat'); this.$nextTick(() => this.$refs.draft.focus()); }
       else if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); this.pal.open = false; this.go(this.tabs[+e.key - 1].t); }
+      else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyN') { e.preventDefault(); this.go('Chat'); if (!this.busy) this.newChat(); }
+      else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyM') { e.preventDefault(); this.go('Chat'); this.toggleSide(); }
     },
     palOpen() { this.pal = {open: true, q: '', i: 0, mem: [], busy: false}; this.$nextTick(() => this.$refs.palq.focus()); },
     palItems() {
@@ -564,6 +731,7 @@ function app() {
         switch (e.type) {
           case 'batch': v.title = e.title; v.nodes = e.nodes; v.chat = e.chat; v.runs = e.runs; this.mwGraph(); break;
           case 'step': turn = null; break;
+          case 'usage': v.stats = this.statLine(e); break;
           case 'tool_start': turn = null; v.items.push({k: ++k, type: 'tool', name: e.label || e.name, args: this.mwArgs(e.args), state: 'run', ms: 0, preview: ''}); break;
           case 'tool_end': { const s = v.items.findLast(i => i.type === 'tool' && i.state === 'run'); if (s) { s.name = e.name; s.state = e.ok ? 'ok' : 'bad'; s.ms = e.ms; s.preview = e.preview || ''; } this.mwGraphSoon(); break; }
           case 'done':
@@ -617,6 +785,10 @@ function app() {
       this.chat.push({key: 'a' + runId + '_' + Date.now(), role: 'assistant', content: '', channel, run_id: runId, pending: true, thinking: '', steps: [], ctx: [], stats: '', files: [], status: '', built: false, turn: 0, of: 0, t0: Date.now(), open: false});
       return this.chat[this.chat.length - 1];
     },
+    // the shell commands the agent has running right now (in front and in the background)
+    async loadTerms() { try { this.terms = await this.api('/api/terminals'); this.clock = Date.now(); } catch (e) {} },
+    async stopTerm(t) { try { await this.api('/api/terminals/' + t.id + '/stop', {}); } catch (e) { this.loadTerms(); } },
+    termFor(t) { const s = Math.max(0, Math.round((this.clock - new Date(t.started)) / 1000)); return s < 60 ? s + ' s' : s < 3600 ? Math.floor(s / 60) + ' m ' + (s % 60) + ' s' : Math.floor(s / 3600) + ' h ' + Math.floor(s % 3600 / 60) + ' m'; },
     async send() {
       const text = this.draft.trim(), files = this.pending;
       if ((!text && !files.length) || this.busy < 0 || this.uploading) return;
@@ -628,7 +800,7 @@ function app() {
       let um = working ? null : bubble();
       this.scroll();
       try {
-        const r = await this.api('/api/chat', {text, attachments: files.map(f => f.id)});
+        const r = await this.api('/api/chat', {text, attachments: files.map(f => f.id), coding: this.coding, spoken: this.autoRead && this.canSpeak()});
         if (r.added) {
           // a task was running (perhaps one started from Telegram): it took the message, and its own event shows it
           if (um) this.chat = this.chat.filter(c => c.key !== um.key);
@@ -636,6 +808,7 @@ function app() {
           if (!this.chat.some(c => c.run_id === r.run_id && c.pending)) this.follow(this.addPending(r.run_id, 'web'), r.run_id, null);
         } else {
           um = um || bubble();
+          this.coding = false;   // coding mode is for one task: the next prompt is a normal one again
           this.busy = r.run_id;
           this.follow(this.addPending(r.run_id, 'web'), r.run_id, um);
         }
@@ -663,6 +836,8 @@ function app() {
     async toggleRecord() {
       if (this.recording) { this._rec.stop(); return; }
       try {
+        // a browser gives the microphone only to a page it trusts: https, or http on this machine (localhost)
+        if (!navigator.mediaDevices) return this.toast(isSecureContext ? 'This browser has no microphone support.' : 'The browser only allows the microphone on https or on localhost. Open the page as http://localhost:' + (location.port || 80) + ' on this machine, or put it behind https.', 'bad');
         const stream = await navigator.mediaDevices.getUserMedia({audio: true});
         const rec = this._rec = new MediaRecorder(stream), chunks = [];
         rec.ondataavailable = e => chunks.push(e.data);
@@ -693,6 +868,15 @@ function app() {
       return n ? n + (n === 1 ? ' step' : ' steps') + (bad ? ' · ' + bad + ' failed' : '') : '';
     },
     stop() { if (this.busy > 0) this.api('/api/run/' + this.busy + '/stop', {}); },
+    // a message of yours back in the box, to change and send again
+    editMsg(m) {
+      this.draft = m.content; this.pending = [...(m.files || [])];
+      this.$nextTick(() => { const d = this.$refs.draft; this.grow(d); d.focus(); d.setSelectionRange(d.value.length, d.value.length); });
+    },
+    // "ask again" sits under the newest answer, when the message it answered is in the window
+    askedBy(i) { for (let j = i - 1; j >= 0; j--) { const c = this.chat[j]; if (c.role === 'assistant') return null; if (c.role === 'user' && c.channel === 'web') return c; } return null; },
+    retryable(i) { const u = this.askedBy(i); return !!u && !this.chat.slice(i + 1).some(c => c.role === 'assistant') && !!(u.content || (u.files || []).length); },
+    retry(i) { const u = this.askedBy(i); if (!u || this.busy) return; this.draft = u.content; this.pending = [...(u.files || [])]; this.send(); },
     follow(m, runId, um) {
       let es, tries = 0, buf = '', tbuf = '', raf = 0;
       const near = () => { const f = this.$refs.feed; return f && f.scrollHeight - f.scrollTop - f.clientHeight < 140; };
@@ -738,6 +922,7 @@ function app() {
             if (e.n > 0 || e.retry) { m.content = ''; m.thinking = ''; } break;
           case 'tool_start': this.saySoon(m, m.content, 'r' + runId + '-' + (m.turn || 1)); m.steps.push({k: m.steps.length, name: e.name, label: e.label || '', state: 'run', args: e.args}); break;
           case 'tool_end': { const s = m.steps.findLast(s => s.state === 'run'); if (s) { s.name = e.name; s.label = e.label || s.label; s.state = e.ok ? 'ok' : 'bad'; s.ms = e.ms; } break; }
+          case 'usage': m.stats = this.statLine(e); break;      // tokens and cost so far, after every turn
           case 'done': m.at = m.at || new Date().toISOString(); m.content = e.answer || m.content || (e.status && e.status !== 'done' ? 'This task did not finish' + (e.error ? ': ' + e.error : '') + '.' : ''); m.status = ''; m.stats = this.statLine(e) + (e.mem_writes ? ' · ' + e.mem_writes + ' memory writes' : ''); end();
             if (e.status === 'done' && e.answer) this.saySoon(m, e.answer, 'r' + runId + '-end');
             break;
@@ -770,7 +955,12 @@ function app() {
       if (t === 'Activity') { this.run = null; this.setAct(this.actView); }
       if (t === 'Settings') { this.loadSettings(); this.loadHealth(); this.api('/api/backups').then(b => this.backups = b); }
     },
-    setMem(v) { this.memView = v; if (v === 'graph') this.$nextTick(() => G.resize()); },
+    setMem(v) {
+      this.memView = v;
+      if (v !== 'graph') return;
+      this.$nextTick(() => G.resize());
+      if (this.graphStale) this.loadGraph();
+    },
     setAct(v) {
       this.actView = v;
       if (v === 'overview') this.api('/api/stats').then(s => { this.stats = s; this.$nextTick(() => this.drawCharts()); });
@@ -881,6 +1071,8 @@ function app() {
       return '';
     },
     // ---------- credit ----------
+    // while a run goes on its turns come seconds apart: ask the providers at most once in five seconds
+    creditSoon() { if (!this.creditTimer) this.creditTimer = setTimeout(() => { this.creditTimer = 0; this.loadCredits(true); }, 5000); },
     async loadCredits(fresh) { try { this.credits = await (await fetch('/api/credits' + (fresh ? '?fresh=1' : ''))).json() || {}; } catch (e) {} },
     // the credit of the provider behind a model, when there is something worth showing
     credit(ref) { const c = this.credits[(ref || '').split('/')[0]]; return c && c.kind !== 'local' && !(c.kind === 'spent' && !c.amount) ? c : null; },
@@ -954,9 +1146,10 @@ function app() {
       this.fixEfforts();
       try { this.setup = await this.api('/api/role', {role: 'agent', model: this.setup.agent.model, effort: this.setup.agent.effort}); this.setupSnap = this.setupCore(); } catch (e) { this.loadSetup(); }
     },
-    hint() {
+    // what the attach button says on hover: what can be attached, and what the chosen model reads itself
+    attachTip() {
       const reads = this.setup ? ['text'].concat(this.setup.agent_inputs.map(k => ({image: 'images', pdf: 'PDF'}[k] || k))) : [];
-      return 'Enter to send · Shift+Enter for a new line' + (reads.length ? ' · this model reads ' + reads.join(', ') : '');
+      return 'Images, audio, video or documents. You can also paste or drop them here.' + (reads.length ? ' This model reads ' + reads.join(', ') + '.' : '');
     },
     async tgAct(chat, action) { await this.api('/api/telegram', {chat, action}); await this.loadSettings(); },
     async tgSaveToken() {

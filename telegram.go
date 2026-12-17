@@ -428,7 +428,7 @@ func (a *App) tgHandle(chat int64, text string, media [][3]string) {
 	}
 	switch text {
 	case "/start":
-		a.tgSend(chat, "Hi! I'm ready. Send me a message.\n\n/new starts a fresh conversation\n/stop stops the task that is running\n/stats shows today's usage")
+		a.tgSend(chat, "Hi! I'm ready. Send me a message.\n\n/new starts a fresh conversation\n/stop stops the task that is running\n/code in front of a message runs that one task in coding mode (larger context, more turns)\n/stats shows today's usage")
 		return
 	case "/stop":
 		if v, ok := a.tgRuns.Load(chat); ok && v.(*Run).stream != nil {
@@ -440,7 +440,7 @@ func (a *App) tgHandle(chat int64, text string, media [][3]string) {
 		return
 	case "/new":
 		a.newConversation("telegram")
-		a.tgSend(chat, "New conversation. I start without the last messages; my memory is still there.")
+		a.tgSend(chat, "New conversation, here and on the web page. I start without the last messages; my memory is still there.")
 		return
 	case "/stats":
 		s := a.q(`SELECT COUNT(*) n, COALESCE(SUM(prompt_tokens),0) pt, COALESCE(SUM(completion_tokens),0) ct, COALESCE(SUM(tool_calls),0) tc
@@ -477,6 +477,7 @@ func (a *App) tgHandle(chat int64, text string, media [][3]string) {
 	r.tgChats[chat] = true
 	r.voiceTo[chat] = spoken
 	r.inMu.Unlock()
+	r.Spoken = spoken && a.use("tts").OK // the answer goes back as a voice message: written for the ear
 	a.tgRuns.Store(chat, r)
 	done := a.tgProgress(chat, r) // one message that says what the agent is doing, edited as it works
 	ans, _ := a.execRun(r, text)

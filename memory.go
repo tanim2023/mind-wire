@@ -19,8 +19,8 @@ import (
 type Memory struct {
 	app  *App
 	mu   sync.RWMutex
-	vecs map[int64][]float32 // empty while the graph index is in use
-	dead map[int64]bool      // superseded nodes: kept, but left out of normal search so they cannot crowd out live ones
+	vecs map[int64][]float32 // every stored vector while vecsHeld; otherwise empty, and vectors are read from SQLite
+	dead map[int64]bool      // superseded nodes and closed threads: kept, but left out of normal search so they cannot crowd out live ones
 	kind map[int64]string
 	trk  map[int64]track // what each memory has shown in use, for ranking
 
@@ -29,6 +29,11 @@ type Memory struct {
 	gready atomic.Bool  // the index agrees with SQLite and search may use it
 	inRAM  atomic.Bool  // vectors are kept in RAM and searched there even though there is an index (see graphStart)
 	gerr   atomic.Value // last problem with the index, as text
+
+	// vecsHeld says that vecs holds every stored vector. It is false whenever memory is too large to keep them in
+	// RAM (graph_search_min or more, with a graph index): then the index searches them, and while it is being built
+	// search reads them from SQLite, one row at a time.
+	vecsHeld atomic.Bool
 }
 
 type Node struct {
@@ -110,11 +115,12 @@ func dot(a, b []float32) float64 {
 }
 
 // load reads what search needs about every node into RAM: kind and status always, the vectors only when
-// there is no graph index to search them with.
+// withVecs (no graph index, or memory small enough that search runs in RAM).
 func (m *Memory) load(withVecs bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.dead, m.kind, m.vecs, m.trk = map[int64]bool{}, map[int64]string{}, map[int64][]float32{}, map[int64]track{}
+	m.vecsHeld.Store(withVecs)
 	col := "NULL"
 	if withVecs {
 		col = "embedding"
@@ -145,7 +151,7 @@ func (m *Memory) load(withVecs bool) {
 
 // setVec records a node's new vector (already saved in SQLite) for search.
 func (m *Memory) setVec(id int64, vec []float32) {
-	if vec != nil && (!m.gready.Load() || m.inRAM.Load()) {
+	if vec != nil && m.vecsHeld.Load() {
 		m.mu.Lock()
 		m.vecs[id] = vec
 		m.mu.Unlock()
@@ -158,7 +164,7 @@ func (m *Memory) vecOf(id int64) []float32 {
 	m.mu.RLock()
 	v := m.vecs[id]
 	m.mu.RUnlock()
-	if v == nil && m.g != nil {
+	if v == nil && !m.vecsHeld.Load() {
 		var b []byte
 		if m.app.db.QueryRow(`SELECT embedding FROM nodes WHERE id=?`, id).Scan(&b) == nil && len(b) > 0 {
 			v = blobToVec(b)
@@ -167,10 +173,10 @@ func (m *Memory) vecOf(id int64) []float32 {
 	return v
 }
 
-// eachVec calls fn for every stored vector: from RAM, or straight from SQLite when the vectors are not
-// held in RAM (only needed if the graph index fails in the middle of a search).
+// eachVec calls fn for every stored vector: from RAM, or straight from SQLite when the vectors are not held in
+// RAM (while the graph index is being built, or if it fails in the middle of a search).
 func (m *Memory) eachVec(fn func(id int64, v []float32)) {
-	if !m.indexSearch() {
+	if m.vecsHeld.Load() {
 		m.mu.RLock()
 		defer m.mu.RUnlock()
 		for id, v := range m.vecs {
@@ -262,9 +268,6 @@ func (m *Memory) Update(ctx context.Context, id int64, e NodeEdit, reason, by st
 	if err != nil {
 		return err
 	}
-	if e.Status != "" && e.Status != "active" && e.Status != "superseded" {
-		return fmt.Errorf("status must be 'active' or 'superseded'")
-	}
 	pick := func(new, old string) string {
 		if strings.TrimSpace(new) != "" {
 			return new
@@ -275,6 +278,13 @@ func (m *Memory) Update(ctx context.Context, id int64, e NodeEdit, reason, by st
 	nk := pick(normKind(e.Kind), n.Kind)
 	if n.Kind == "working_state" {
 		nk = n.Kind
+	}
+	// a thread is open while active and closed when done; closed is not a judgement on its truth, so only threads have it
+	switch {
+	case ns == "closed" && nk != "thread":
+		return fmt.Errorf("only a thread can be closed: set status 'superseded' when a memory is no longer true")
+	case ns != "active" && ns != "superseded" && ns != "closed":
+		return fmt.Errorf("status must be 'active', 'superseded' or (for a thread) 'closed'")
 	}
 	if nt == n.Title && nb == n.Body && ns == n.Status && nk == n.Kind && nm == n.Meta {
 		return nil
@@ -298,8 +308,13 @@ func (m *Memory) Update(ctx context.Context, id int64, e NodeEdit, reason, by st
 	}
 	m.mu.Unlock()
 	action := "updated"
-	if ns != n.Status && ns == "superseded" {
-		action = "superseded"
+	if ns != n.Status {
+		switch {
+		case ns == "superseded" || ns == "closed":
+			action = ns
+		case n.Status == "closed":
+			action = "reopened"
+		}
 	}
 	m.app.hub.publish(Event{"type": "node", "action": action, "id": id, "kind": n.Kind, "title": nt, "by": by})
 	if nt != n.Title || nb != n.Body || nk != n.Kind {
@@ -423,8 +438,8 @@ type Find struct {
 	Query         string
 	Vec           []float32 // the query's embedding, if the caller already has it
 	K             int       // how many results
-	Kind, NotKind string    // only this kind / every kind except this one
-	Dead          bool      // include superseded nodes
+	Kind, NotKind string    // only this kind / every kind except these (one kind, or several separated by commas)
+	Dead          bool      // include superseded nodes and closed threads
 	Min           float64   // lowest match score (0-100) to return
 	KeywordOnly   bool      // do not try to embed the query (the caller already knows embeddings are unavailable)
 }
@@ -444,7 +459,7 @@ func (m *Memory) Search(ctx context.Context, f Find) ([]Node, error) {
 	}
 	keep := func(id int64) bool {
 		k := m.kind[id]
-		return k != "working_state" && (f.Kind == "" || k == f.Kind) && (f.NotKind == "" || k != f.NotKind) && (f.Dead || !m.dead[id])
+		return k != "working_state" && (f.Kind == "" || k == f.Kind) && !kindIn(f.NotKind, k) && (f.Dead || !m.dead[id])
 	}
 	if f.Vec == nil && !f.KeywordOnly {
 		f.Vec, _ = m.app.llm.EmbedQuery(ctx, f.Query)
@@ -551,6 +566,16 @@ func (m *Memory) Search(ctx context.Context, f Find) ([]Node, error) {
 		}
 	}
 	return out, nil
+}
+
+// kindIn reports whether kind k is in list, one kind or several separated by commas.
+func kindIn(list, k string) bool {
+	for _, x := range strings.Split(list, ",") {
+		if x = strings.TrimSpace(x); x != "" && x == k {
+			return true
+		}
+	}
+	return false
 }
 
 // Similar returns nodes close to an existing node (used by mind-wire).

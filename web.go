@@ -67,6 +67,9 @@ func (a *App) paged(page, size int, sel, where, order string, args ...any) map[s
 	return map[string]any{"rows": rows, "total": total, "page": page, "size": size, "more": page*size < total}
 }
 
+// graphViewMax is how many memories the graph view draws: the most recently changed ones.
+const graphViewMax = "500"
+
 // memKinds counts the memories of each kind, for the filter above the memory list.
 func (a *App) memKinds() []map[string]any {
 	return a.q(`SELECT kind, COUNT(*) n FROM nodes GROUP BY kind ORDER BY n DESC, kind`)
@@ -104,8 +107,22 @@ func (a *App) serveWeb(ln net.Listener) error {
 			return
 		}
 		run := a.startRun("web", text, "agent", atts...)
+		run.Coding, _ = m["coding"].(bool) // coding mode is asked for with each prompt, and ends with its task
+		// reading aloud is on in the page: the answer is written for the ear
+		if on, _ := m["spoken"].(bool); on && a.use("tts").OK {
+			run.Spoken = true
+		}
 		go a.execRun(run, text)
 		writeJSON(w, map[string]any{"run_id": run.ID})
+	})
+	// the shell commands the agent has running now, in front and in the background
+	mux.HandleFunc("GET /api/terminals", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.termJSON()) })
+	mux.HandleFunc("POST /api/terminals/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
+		if a.termStop(pathID(r)) == nil {
+			http.Error(w, "that command is not running", 404)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("GET /api/history", func(w http.ResponseWriter, r *http.Request) {
 		// the page shows the newest messages and asks for older ones (before=<message id>) as the user scrolls up
@@ -117,44 +134,16 @@ func (a *App) serveWeb(ln net.Listener) error {
 		if limit < 1 || limit > 100 {
 			limit = 10
 		}
-		msgs := a.q(`SELECT * FROM (SELECT m.id, m.run_id, m.channel, m.role, m.content, m.created_at, r.duration_ms, r.prompt_tokens,
-			r.completion_tokens, r.tool_calls, r.ctx_nodes, r.status, r.cost FROM messages m JOIN runs r ON r.id=m.run_id
-			WHERE m.channel!='mindwire' AND m.id>? AND m.id<? AND (m.role='user' OR m.is_final=1) ORDER BY m.id DESC LIMIT ?) ORDER BY id`,
-			a.setting("chat_cleared", "0"), before, limit+1)
-		more := len(msgs) > limit // one extra row was asked for, only to learn whether older messages exist
-		if more {
-			msgs = msgs[1:]
-		}
-		files := []map[string]any{}
-		if len(msgs) > 0 {
-			files = a.q(`SELECT id, run_id, direction, name, mime, size, caption FROM attachments WHERE run_id>=? AND run_id<=? ORDER BY id`,
-				msgs[0]["run_id"], msgs[len(msgs)-1]["run_id"])
-		}
-		// fresh: the next web prompt starts without the previous exchange
-		var lastWeb, fresh int64
-		a.db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM messages WHERE channel='web'`).Scan(&lastWeb)
-		fresh, _ = strconv.ParseInt(a.setting("fresh_web", "0"), 10, 64)
-		out := map[string]any{"messages": msgs, "files": files, "more": more, "fresh": fresh > 0 && fresh >= lastWeb}
+		out := a.history(before, limit, r.URL.Query().Get("cross") != "")
 		// a task that is working right now: a page that was just (re)loaded picks it up and shows it live again
 		if cur := a.cur.Load(); cur != nil && before == 1<<62 {
 			out["running"] = map[string]any{"run": cur.ID, "channel": cur.Channel}
 		}
 		writeJSON(w, out)
 	})
-	// clear: empty the chat window (the history itself is kept). new: also start the next prompt without the last exchange.
+	// a new conversation: the window empties and the next prompt starts without the last exchange. Nothing is deleted.
 	mux.HandleFunc("POST /api/conversation", func(w http.ResponseWriter, r *http.Request) {
-		action := sArg(readJSON(r), "action")
-		if action != "clear" && action != "new" {
-			http.Error(w, "action must be clear or new", 400)
-			return
-		}
-		var last int64
-		a.db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM messages`).Scan(&last)
-		a.setSetting("chat_cleared", strconv.FormatInt(last, 10))
-		if action == "new" {
-			a.newConversation("web")
-		}
-		writeJSON(w, map[string]any{"ok": true})
+		writeJSON(w, map[string]any{"ok": true, "start": a.newConversation("web")})
 	})
 	mux.HandleFunc("GET /api/run/{id}/memory", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.runMemory(pathID(r))) })
 	mux.HandleFunc("GET /api/run/{id}/raw", func(w http.ResponseWriter, r *http.Request) {
@@ -237,10 +226,16 @@ func (a *App) serveWeb(ln net.Listener) error {
 		a.db.QueryRow(`SELECT status FROM runs WHERE id=?`, id).Scan(&status)
 		writeJSON(w, map[string]any{"run": id, "running": status == "running" && a.hub.get(id) != nil, "batch": b})
 	})
+	// The graph view draws the newest memories only, and only the connections among them: what it sends stays
+	// the same size however large memory grows. total is how many memories there are in all.
 	mux.HandleFunc("GET /api/graph", func(w http.ResponseWriter, r *http.Request) {
+		const newest = `SELECT id FROM nodes WHERE kind!='working_state' ORDER BY updated_at DESC LIMIT ` + graphViewMax
+		var total int
+		a.db.QueryRow(`SELECT COUNT(*) FROM nodes WHERE kind!='working_state'`).Scan(&total)
 		writeJSON(w, map[string]any{
-			"nodes": a.q(`SELECT id, kind, title, status, created_by, review, updated_at FROM nodes WHERE kind!='working_state' ORDER BY updated_at DESC LIMIT 500`),
-			"edges": a.q(`SELECT src, dst, rel, created_by FROM edges`),
+			"nodes": a.q(`SELECT id, kind, title, status, created_by, review, updated_at FROM nodes WHERE id IN (` + newest + `) ORDER BY updated_at DESC`),
+			"edges": a.q(`WITH v AS (` + newest + `) SELECT src, dst, rel, created_by FROM edges WHERE src IN (SELECT id FROM v) AND dst IN (SELECT id FROM v)`),
+			"total": total,
 		})
 	})
 
@@ -973,4 +968,40 @@ func (a *App) stats() map[string]any {
 		"mw_unread":     unread,
 		"working_state": ws,
 	}
+}
+
+// history is one page of the chat window, oldest first. The window opens on the current conversation: what
+// came before it is sent only when it is asked for (cross). "starts" are the places in this page where a
+// conversation began, each shown as a line after the message it names.
+func (a *App) history(before int64, limit int, cross bool) map[string]any {
+	var start int64
+	a.db.QueryRow(`SELECT COALESCE(MAX(after_msg),0) FROM conversations WHERE channel IN ('web','telegram')`).Scan(&start)
+	const shown = `channel!='mindwire' AND (role='user' OR is_final=1)`
+	floor := start
+	if cross {
+		floor = 0
+	}
+	msgs := a.q(`SELECT * FROM (SELECT m.id, m.run_id, m.channel, m.role, m.content, m.created_at, r.duration_ms, r.prompt_tokens,
+		r.completion_tokens, r.tool_calls, r.ctx_nodes, r.status, r.cost FROM messages m JOIN runs r ON r.id=m.run_id
+		WHERE m.channel!='mindwire' AND m.id>? AND m.id<? AND (m.role='user' OR m.is_final=1) ORDER BY m.id DESC LIMIT ?) ORDER BY id`,
+		floor, before, limit+1)
+	more := len(msgs) > limit // one extra row was asked for, only to learn whether older messages exist
+	if more {
+		msgs = msgs[1:]
+	}
+	files, starts := []map[string]any{}, []map[string]any{}
+	if len(msgs) > 0 {
+		files = a.q(`SELECT id, run_id, direction, name, mime, size, caption FROM attachments WHERE run_id>=? AND run_id<=? ORDER BY id`,
+			msgs[0]["run_id"], msgs[len(msgs)-1]["run_id"])
+		// a start before the first message of this page belongs to the page above it
+		starts = a.q(`SELECT id, channel, after_msg, at FROM conversations WHERE after_msg>=? AND after_msg<? ORDER BY after_msg, id`, msgs[0]["id"], before)
+	}
+	// fresh: the next prompt starts without the previous exchange
+	var lastWeb, fresh int64
+	var earlier bool
+	a.db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM messages WHERE channel IN ('web','telegram')`).Scan(&lastWeb)
+	a.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM messages WHERE id<=? AND `+shown+`)`, start).Scan(&earlier)
+	fresh, _ = strconv.ParseInt(a.setting("fresh_web", "0"), 10, 64)
+	return map[string]any{"messages": msgs, "files": files, "starts": starts, "more": more, "start": start, "earlier": earlier,
+		"fresh": fresh > 0 && fresh >= lastWeb}
 }

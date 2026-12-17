@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"fmt"
 	"log"
 	"time"
 
@@ -33,6 +34,9 @@ CREATE TABLE IF NOT EXISTS nodes(
   status TEXT DEFAULT 'active', version INTEGER DEFAULT 1,
   source_msg_id INTEGER DEFAULT 0, created_by TEXT DEFAULT 'agent', meta TEXT DEFAULT '',
   review TEXT DEFAULT 'unchecked', embedding BLOB, created_at TEXT, updated_at TEXT);
+-- the newest memories (graph view, memory list) and counts by kind, read without scanning every row
+CREATE INDEX IF NOT EXISTS nodes_updated ON nodes(updated_at);
+CREATE INDEX IF NOT EXISTS nodes_kind ON nodes(kind);
 
 CREATE TABLE IF NOT EXISTS node_history(
   id INTEGER PRIMARY KEY, node_id INTEGER, version INTEGER, title TEXT, body TEXT, status TEXT,
@@ -44,6 +48,9 @@ CREATE TABLE IF NOT EXISTS edges(
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
 
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+
+-- where each conversation began: the first message of it is the one after after_msg
+CREATE TABLE IF NOT EXISTS conversations(id INTEGER PRIMARY KEY, channel TEXT, after_msg INTEGER, at TEXT);
 
 CREATE TABLE IF NOT EXISTS schedules(
   id INTEGER PRIMARY KEY, title TEXT, prompt TEXT, next_run TEXT, repeat_minutes INTEGER DEFAULT 0,
@@ -81,6 +88,13 @@ func openDB(path string) *sql.DB {
 	db.Exec(`ALTER TABLE nodes ADD COLUMN last_recalled TEXT DEFAULT ''`)
 	db.Exec(`ALTER TABLE nodes ADD COLUMN helped INTEGER DEFAULT 0`)
 	db.Exec(`ALTER TABLE nodes ADD COLUMN misled INTEGER DEFAULT 0`)
+	// conversations were not recorded at first: the newest start of each channel is known from its setting
+	db.Exec(`INSERT INTO conversations(channel, after_msg, at)
+		SELECT substr(key, 7), CAST(value AS INTEGER), COALESCE((SELECT created_at FROM messages WHERE id=CAST(value AS INTEGER)), '')
+		FROM settings WHERE key LIKE 'fresh\_%' ESCAPE '\' AND CAST(value AS INTEGER) > 0 AND NOT EXISTS (SELECT 1 FROM conversations)`)
+	// the web page and Telegram became one conversation: both start where the later of the two did
+	db.Exec(`UPDATE settings SET value=(SELECT MAX(CAST(value AS INTEGER)) FROM settings WHERE key IN ('fresh_web','fresh_telegram'))
+		WHERE key IN ('fresh_web','fresh_telegram')`)
 	return db
 }
 
@@ -128,6 +142,17 @@ func (a *App) setting(key, def string) string {
 
 func (a *App) setSetting(key, val string) {
 	a.db.Exec(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, val)
+}
+
+// clipEnds keeps the start and the end of a long text (a conclusion or an error is usually at the end) and says
+// in the gap how much is left out and how to read all of it.
+func clipEnds(s string, n int, how string) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	head, tail := n*2/3, n/3
+	return string(r[:head]) + fmt.Sprintf("\n[... %d characters left out here%s ...]\n", len(r)-head-tail, how) + string(r[len(r)-tail:])
 }
 
 func clip(s string, n int) string {

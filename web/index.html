@@ -16,59 +16,54 @@
   <nav class="nav" x-ref="nav">
     <span class="navglow" x-ref="navglow"></span>
     <template x-for="(t, i) in tabs" :key="t.t">
-      <button :class="tab===t.t && 'on'" @click="go(t.t)" :title="t.t + '  (Alt+' + (i + 1) + ')'" :aria-current="tab===t.t ? 'page' : null">
+      <button :class="tab===t.t && 'on'" @click="go(t.t)" :data-tip="t.t" :data-kbd="'Alt ' + (i + 1)" :aria-label="t.t" :aria-current="tab===t.t ? 'page' : null">
         <svg viewBox="0 0 24 24" x-html="t.i"></svg><span x-text="t.t"></span></button>
     </template>
   </nav>
   <div class="pill" :class="mw.active && 'live'" :title="(mw.text ? mw.text + ' — ' : '') + 'click to watch mind-wire'" @click="mwShow()">
     <span class="dot"></span><span x-text="mw.active ? 'Mind-wire is re-thinking…' : 'Mind-wire idle'"></span>
   </div>
-  <button class="kbtn" @click="palOpen()" title="Search memories, jump to a page, run an action"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg><span>Search</span><kbd>Ctrl K</kbd></button>
-  <button class="icon" x-show="auth.password_set" x-cloak @click="signOut()" title="Sign out"><svg viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 16l4-4-4-4M14 12H4"/></svg></button>
-  <button class="icon" @click="setTheme()" title="Switch light / dark"><svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.500z"/></svg></button>
+  <button class="kbtn" @click="palOpen()" data-tip="Search" data-tip-sub="Find memories, jump to a page or run an action"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg><span>Search</span><kbd>Ctrl K</kbd></button>
+  <button class="icon" x-show="auth.password_set" x-cloak @click="signOut()" aria-label="Sign out" data-tip="Sign out"><svg viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 16l4-4-4-4M14 12H4"/></svg></button>
+  <button class="icon" @click="setTheme()" aria-label="Light or dark" data-tip="Light or dark" data-tip-sub="Switch the colour theme"><svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.500z"/></svg></button>
 </header>
 
 <!-- ================= CHAT ================= -->
 <section class="home" x-show="tab==='Chat'">
-  <div class="chatcol" :class="dragging && 'drag'" @dragover.prevent="dragging=true" @dragleave.prevent="dragging=false" @drop.prevent="dragging=false; upload($event.dataTransfer.files)">
+  <div class="chatcol" :class="{drag: dragging, blank: !chat.length}" @dragover.prevent="dragging=true" @dragleave.prevent="dragging=false" @drop.prevent="dragging=false; upload($event.dataTransfer.files)">
     <div class="chatbar">
-      <button class="btn ghost sm" @click="newChat()" :disabled="!!busy" title="The next message starts without the previous messages. Memory is kept."><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New conversation</button>
-      <button class="btn ghost sm" @click="clearChat()" :disabled="!!busy || !chat.length" title="Empty this window. Nothing is deleted from the history."><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>Clear window</button>
-      <span class="tag" x-show="fresh" title="The next message is sent without the previous exchange">fresh context</span>
       <span style="flex:1"></span>
-      <template x-if="setup">
-        <span class="row" style="gap:6px;flex-wrap:nowrap">
-          <select class="mini" x-model="setup.agent.model" @change="setRole()" title="The agent's model">
-            <template x-for="m in modelsOf('chat')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.agent.model"></option></template></select>
-          <select class="mini" x-model="setup.agent.effort" @change="setRole()" x-show="effortsOf(setup.agent.model).length" title="Thinking level">
-            <option value="">thinking: default</option>
-            <template x-for="e in effortsOf(setup.agent.model)" :key="e"><option :value="e" x-text="'thinking: ' + e" :selected="e===setup.agent.effort"></option></template></select>
-          <template x-if="credit(setup.agent.model)"><span class="credit" :class="creditClass(credit(setup.agent.model))" :title="credit(setup.agent.model).detail" x-text="credit(setup.agent.model).text" @click="loadCredits(true)"></span></template>
-        </span>
-      </template>
-      <button class="btn ghost sm" :class="autoRead && 'on'" x-show="canSpeak()" x-cloak @click="toggleAutoRead()" :title="autoRead ? 'New answers are read aloud. Click to turn off' : 'Read each new answer aloud'"><svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg><span x-text="autoRead ? 'Reading' : 'Read aloud'"></span></button>
-      <button class="btn ghost sm" :class="showSide && 'on'" @click="toggleSide()" title="Show the memories used and written for an answer"><svg viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.3 8.2l2.6 7.6M16.6 8.1l-3.4 7.7M8.5 6.8l7-.6"/></svg>Memory</button>
+      <div class="tbar" role="toolbar" aria-label="Conversation">
+        <button class="tb" @click="newChat()" :disabled="!!busy" aria-label="New conversation" data-tip="New conversation" data-tip-sub="Empties this window; the next message starts without the earlier ones. Memory and history are kept." data-kbd="Alt N">
+          <svg viewBox="0 0 24 24"><path d="M20 11.5V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v14l4-3.5h4.5"/><path d="M18 14.5v6M15 17.5h6"/></svg></button>
+        <i class="tsep" x-show="canSpeak()" x-cloak></i>
+        <button class="tb" :class="autoRead && 'on'" x-show="canSpeak()" x-cloak @click="toggleAutoRead()" :aria-pressed="autoRead" aria-label="Read answers aloud"
+          :data-tip="autoRead ? 'Reading answers aloud' : 'Read answers aloud'" :data-tip-sub="autoRead ? 'On: each new answer is spoken. Click to turn off.' : 'Speak each new answer as it arrives'">
+          <svg class="spk" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path class="w1" d="M15.5 9a4 4 0 0 1 0 6"/><path class="w2" d="M18 6.5a7.5 7.5 0 0 1 0 11"/></svg></button>
+        <i class="tsep"></i>
+        <button class="tb" :class="showSide && 'on'" @click="toggleSide()" :aria-pressed="showSide" aria-label="Memory panel"
+          :data-tip="showSide ? 'Hide the memory panel' : 'Show the memory panel'" data-tip-sub="The memories each answer used and wrote" data-kbd="Alt M">
+          <svg viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.3 8.2l2.6 7.6M16.6 8.1l-3.4 7.7M8.5 6.8l7-.6"/></svg></button>
+      </div>
     </div>
     <div class="dropzone" x-show="dragging" x-cloak><div><svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"/></svg><b>Drop to attach</b><span>Images, audio, video or documents</span></div></div>
     <div class="feed" x-ref="feed" @scroll.passive="feedScroll($event)">
-      <button class="older" x-show="hist.more && chat.length" @click="loadOlder()" :disabled="hist.busy" x-text="hist.busy ? 'Loading…' : 'Show earlier messages'"></button>
+      <button class="older" x-show="hist.more || hist.past" x-cloak @click="loadOlder(true)" :disabled="hist.busy" x-text="hist.busy ? 'Loading…' : 'Show earlier messages'"></button>
       <div class="empty" x-show="!chat.length">
         <span class="core big"></span>
-        <b x-text="fresh ? 'New conversation' : greeting()"></b>
-        <span x-show="fresh">The agent starts without the earlier messages. Everything in its memory is still there.</span>
-        <span x-show="!fresh">Every message starts from memory and the last exchange.</span>
-        <div class="ideas">
-          <template x-for="s in ideas" :key="s.t">
-            <button class="idea" @click="useIdea(s)"><b x-text="s.t"></b><span x-text="s.d"></span></button>
-          </template>
-        </div>
+        <b x-text="fresh ? 'Fresh start' : greeting()"></b>
+        <span x-text="fresh ? 'The agent starts without the earlier messages. Everything in its memory is still there.' : 'What shall we work on? Every message starts from memory and the last exchange.'"></span>
       </div>
       <template x-for="(m, i) in chat" :key="m.key">
-        <div class="msg" :class="m.role">
+        <div class="msg" :class="[m.role, i === chat.length - 1 && 'last']">
           <div class="daysep" x-show="daySep(i)"><span x-text="daySep(i)"></span></div>
+          <template x-if="m.role==='mark'">
+            <div class="convsep"><span x-text="markText(m)"></span><small>The agent starts here without the messages above</small></div>
+          </template>
           <template x-if="m.role==='user'">
             <div>
-              <div class="bubble" x-show="m.content" x-text="m.content"></div>
+              <!-- kept on one line: the bubble is white-space:pre-wrap, so whitespace between the tags would show -->
+              <div class="bubble" x-show="m.content"><span x-text="clip(m.content) && !m.open ? clip(m.content) : m.content"></span><button class="more" x-show="clip(m.content)" @click="m.open = !m.open" :aria-expanded="!!m.open" x-text="m.open ? 'Show less' : moreText(m.content)"></button></div>
               <div class="midnote" x-show="m.mid" x-text="'sent while the agent was working' + (m.channel && m.channel !== 'web' ? ' · ' + m.channel : '')"></div>
               <div class="files" x-show="m.files.length">
                 <template x-for="f in m.files" :key="f.id">
@@ -81,90 +76,148 @@
                   </div>
                 </template>
               </div>
-              <div class="meta"><span class="tag" x-show="m.channel!=='web'" x-text="m.channel"></span><span x-text="clock(m.at)"></span></div>
+              <div class="meta">
+                <span class="acts">
+                  <button class="ab" x-show="m.content" @click="copy(m.content, $el)" aria-label="Copy" data-tip="Copy">
+                    <svg viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg></button>
+                  <button class="ab" x-show="m.content && !busy" @click="editMsg(m)" aria-label="Edit" data-tip="Edit" data-tip-sub="Puts this message back in the box to change and send again">
+                    <svg viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button>
+                </span>
+                <span class="tag" x-show="m.channel!=='web'" x-text="m.channel"></span><span x-text="clock(m.at)" :data-tip="when(m.at)"></span></div>
             </div>
           </template>
           <template x-if="m.role==='assistant'">
-            <div>
-              <div class="bubble" :class="m.pending && 'live'">
-                <div class="rl-bar" x-show="m.pending && m.of"><i :style="'width:' + Math.min(100, 100 * (m.turn || 0) / (m.of || 1)) + '%'"></i></div>
-                <div class="runline" x-show="m.pending">
-                  <span class="core sm work"></span>
-                  <span class="rl-text" x-text="stage(m)"></span>
-                  <span class="rl-meta" x-text="(m.turn ? 'turn ' + m.turn + (m.of ? '/' + m.of : '') + ' · ' : '') + elapsed(m)"></span>
-                </div>
-                <div class="steps" x-show="m.steps.length">
-                  <button class="chip more" x-show="stepsNote(m)" @click="m.open = !m.open" x-text="stepsNote(m)"></button>
-                  <template x-for="s in stepsShown(m)" :key="s.k">
-                    <span class="chip" :class="s.state" :title="s.name + ' ' + s.args">
-                      <span class="st" x-text="s.state==='ok' ? '✓' : s.state==='bad' ? '✗' : ''"></span>
-                      <span x-text="(s.label || s.name) + (s.ms ? ' · ' + dur(s.ms) : '')"></span>
-                    </span>
-                  </template>
-                </div>
-                <div class="think" x-show="m.pending && m.thinking && !m.content"><span x-text="m.thinking.slice(-500)"></span></div>
-                <div class="md" :class="m.pending && m.content && 'caret'" x-html="md(m.content)"></div>
-                <div class="files" x-show="m.files.length">
-                <template x-for="f in m.files" :key="f.id">
-                  <div class="file">
-                    <template x-if="f.mime.startsWith('image/') && f.mime!=='image/svg+xml'"><a :href="'/api/file/' + f.id" target="_blank"><img :src="'/api/file/' + f.id" :alt="f.name" loading="lazy"></a></template>
-                    <template x-if="f.mime.startsWith('audio/')"><audio controls preload="none" :src="'/api/file/' + f.id"></audio></template>
-                    <template x-if="f.mime.startsWith('video/')"><video controls preload="metadata" :src="'/api/file/' + f.id"></video></template>
-                    <a class="chip click" :href="'/api/file/' + f.id" target="_blank" :download="isMedia(f) ? null : f.name"><span x-text="(isMedia(f) ? '' : '📄 ') + f.name + ' · ' + size(f.size)"></span></a>
-                    <div class="small" x-show="f.caption" x-text="f.caption"></div>
+            <div class="abox">
+              <span class="av core" :class="m.pending && 'work'" aria-hidden="true"></span>
+              <div class="acol">
+                <div class="bubble" :class="m.pending && 'live'">
+                  <div class="rl-bar" x-show="m.pending && m.of"><i :style="'width:' + Math.min(100, 100 * (m.turn || 0) / (m.of || 1)) + '%'"></i></div>
+                  <div class="runline" x-show="m.pending">
+                    <span class="rl-text" x-text="stage(m)"></span>
+                    <span class="rl-meta" x-text="(m.turn ? 'turn ' + m.turn + (m.of ? '/' + m.of : '') + ' · ' : '') + elapsed(m)"></span>
                   </div>
-                </template>
-              </div>
-                <div class="receipt" x-show="m.ctx.length || m.stats">
-                  <span x-show="m.ctx.length">Recalled:</span>
-                  <template x-for="n in m.ctx.slice(0, 6)" :key="n.id">
-                    <span class="chip click" @click="openNode(n.id)" x-text="'#' + n.id + ' ' + n.title.slice(0,28)"></span>
+                  <div class="steps" x-show="m.steps.length">
+                    <button class="chip more" x-show="stepsNote(m)" @click="m.open = !m.open" x-text="stepsNote(m)"></button>
+                    <template x-for="s in stepsShown(m)" :key="s.k">
+                      <span class="chip" :class="s.state" :data-tip="s.label || s.name" :data-tip-sub="s.args ? String(s.args).slice(0, 180) : null">
+                        <span class="st" x-text="s.state==='ok' ? '✓' : s.state==='bad' ? '✗' : ''"></span>
+                        <span x-text="(s.label || s.name) + (s.ms ? ' · ' + dur(s.ms) : '')"></span>
+                      </span>
+                    </template>
+                  </div>
+                  <div class="think" x-show="m.pending && m.thinking && !m.content"><span x-text="m.thinking.slice(-500)"></span></div>
+                  <div class="md" :class="m.pending && m.content && 'caret'" x-html="md(m.content)"></div>
+                  <div class="files" x-show="m.files.length">
+                  <template x-for="f in m.files" :key="f.id">
+                    <div class="file">
+                      <template x-if="f.mime.startsWith('image/') && f.mime!=='image/svg+xml'"><a :href="'/api/file/' + f.id" target="_blank"><img :src="'/api/file/' + f.id" :alt="f.name" loading="lazy"></a></template>
+                      <template x-if="f.mime.startsWith('audio/')"><audio controls preload="none" :src="'/api/file/' + f.id"></audio></template>
+                      <template x-if="f.mime.startsWith('video/')"><video controls preload="metadata" :src="'/api/file/' + f.id"></video></template>
+                      <a class="chip click" :href="'/api/file/' + f.id" target="_blank" :download="isMedia(f) ? null : f.name"><span x-text="(isMedia(f) ? '' : '📄 ') + f.name + ' · ' + size(f.size)"></span></a>
+                      <div class="small" x-show="f.caption" x-text="f.caption"></div>
+                    </div>
                   </template>
-                  <span x-show="m.ctx.length > 6" x-text="'+' + (m.ctx.length - 6)"></span>
-                  <span x-show="m.stats" x-text="m.stats"></span>
-                  <span x-show="m.at && !m.pending" x-text="clock(m.at)" :title="when(m.at)"></span>
-                  <span style="flex:1"></span>
-                  <button class="lnk" :class="say.key===m.key && 'on'" x-show="canSpeak() && !m.pending && m.content" @click="readAloud(m)" :title="say.key===m.key ? 'Stop' : 'Read this answer aloud'" x-text="say.key===m.key ? (say.loading ? 'making audio…' : '■ stop') : '▶ listen'"></button>
-                  <button class="lnk" x-show="!m.pending && m.content" @click="copy(m.content, $el)">copy</button>
-                  <a href="#" @click.prevent="showMemory(m.run_id)">memory</a>
-                  <a href="#" x-show="!m.pending" @click.prevent="openRun(m.run_id)">details</a>
-                  <a href="#" x-show="!m.pending" @click.prevent="openRaw(m.run_id)">raw</a>
+                </div>
+                  <div class="receipt" x-show="m.ctx.length || m.stats">
+                    <span class="recall" x-show="m.ctx.length" data-tip="Recalled" data-tip-sub="Memories, skills and rules that were in the context of this answer. Click one to open it.">
+                      <svg viewBox="0 0 24 24"><path d="M12 5a3 3 0 0 0-5.8 1A3.2 3.2 0 0 0 4 9.2a3.3 3.3 0 0 0 .8 5.4A3.2 3.2 0 0 0 8 19a3 3 0 0 0 4 .8M12 5a3 3 0 0 1 5.8 1A3.2 3.2 0 0 1 20 9.2a3.3 3.3 0 0 1-.8 5.4A3.2 3.2 0 0 1 16 19a3 3 0 0 1-4 .8M12 5v15"/></svg></span>
+                    <template x-for="n in m.ctx.slice(0, 6)" :key="n.id">
+                      <span class="chip click" @click="openNode(n.id)" :data-tip="'#' + n.id + ' ' + n.title" :data-tip-sub="n.kind + (n.score ? ' · ' + n.score + '% match' : '')" x-text="'#' + n.id + ' ' + n.title.slice(0,28)"></span>
+                    </template>
+                    <span x-show="m.ctx.length > 6" x-text="'+' + (m.ctx.length - 6)" :data-tip="m.ctx.slice(6).map(n => '#' + n.id + ' ' + n.title).join(', ')"></span>
+                    <span style="flex:1"></span>
+                    <span class="stat" x-show="m.stats" x-text="m.stats"></span>
+                  </div>
+                </div>
+                <div class="acts" x-show="m.content || m.run_id">
+                  <button class="ab" :class="say.key===m.key && 'on'" x-show="canSpeak() && !m.pending && m.content" @click="readAloud(m)" :aria-label="say.key===m.key ? 'Stop reading' : 'Read aloud'"
+                    :data-tip="say.key===m.key ? (say.loading ? 'Making the audio…' : 'Stop reading') : 'Read aloud'">
+                    <svg viewBox="0 0 24 24" x-show="say.key!==m.key"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg>
+                    <svg viewBox="0 0 24 24" x-show="say.key===m.key && say.loading" class="spin"><path d="M12 4a8 8 0 1 0 8 8"/></svg>
+                    <svg viewBox="0 0 24 24" x-show="say.key===m.key && !say.loading"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>
+                  <button class="ab" x-show="!m.pending && m.content" @click="copy(m.content, $el)" aria-label="Copy" data-tip="Copy" data-tip-sub="The answer as text">
+                    <svg viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg></button>
+                  <button class="ab" x-show="!m.pending && !busy && retryable(i)" @click="retry(i)" aria-label="Ask again" data-tip="Ask again" data-tip-sub="Sends your last message once more">
+                    <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.7 5.6L4 15.5M4 20v-4.5h4.5"/></svg></button>
+                  <i class="asep" x-show="!m.pending && m.content"></i>
+                  <button class="ab" @click="showMemory(m.run_id)" aria-label="Memory" data-tip="Memory" data-tip-sub="The memories this answer used and wrote, in the panel">
+                    <svg viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.3 8.2l2.6 7.6M16.6 8.1l-3.4 7.7M8.5 6.8l7-.6"/></svg></button>
+                  <button class="ab" x-show="!m.pending" @click="openRun(m.run_id)" aria-label="Details" data-tip="Details" data-tip-sub="Every step, tool call and number of this run">
+                    <svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></svg></button>
+                  <button class="ab" x-show="!m.pending" @click="openRaw(m.run_id)" aria-label="Raw request" data-tip="Raw request" data-tip-sub="Exactly what was sent to the model and what came back">
+                    <svg viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 4.5l-3 15"/></svg></button>
+                  <span class="when" x-show="m.at && !m.pending" x-text="clock(m.at)" :data-tip="when(m.at)"></span>
+                  <span class="tag" x-show="m.channel!=='web'" x-text="m.channel"></span>
                 </div>
               </div>
-              <div class="meta" x-show="m.channel!=='web'"><span class="tag" x-text="m.channel"></span></div>
             </div>
           </template>
         </div>
       </template>
     </div>
-    <button class="jump" x-show="away && chat.length" x-cloak @click="away = false; scroll(true)"><svg viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg>Latest</button>
+    <button class="jump" x-show="away && chat.length" x-cloak @click="away = false; scroll(true)" aria-label="Latest message" data-tip="Latest message"><svg viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button>
+    <div class="terms" x-show="terms.length" x-cloak role="status" aria-label="Commands the agent is running">
+      <span class="terms-h" x-text="'Running ' + terms.length + ' of 3'"></span>
+      <template x-for="t in terms" :key="t.id">
+        <span class="term" :data-tip="t.command" :data-tip-sub="(t.background ? 'Runs in the background, output in ' + t.log : 'The agent is waiting for this command') + ' · prompt #' + t.run_id">
+          <i class="dot"></i>
+          <b x-text="t.name || 'bash'"></b>
+          <code x-text="t.command"></code>
+          <span class="muted" x-text="(t.background ? 'background · ' : '') + termFor(t)"></span>
+          <button class="x" @click="stopTerm(t)" :aria-label="'Stop command ' + t.id" data-tip="Stop this command">✕</button>
+        </span>
+      </template>
+    </div>
     <div class="attach" x-show="pending.length || uploading">
       <template x-for="(f,i) in pending" :key="f.id">
         <span class="chip">
           <img x-show="f.mime.startsWith('image/')" :src="'/api/file/' + f.id" alt="">
           <span x-text="f.name + ' · ' + size(f.size)"></span>
-          <button class="x" @click="pending.splice(i,1)" title="Remove">✕</button>
+          <button class="x" @click="pending.splice(i,1)" aria-label="Remove" data-tip="Remove">✕</button>
         </span>
       </template>
       <span class="muted small" x-show="uploading">Uploading…</span>
     </div>
     <div class="composer"><div class="box" :class="busy && 'busy'">
       <input type="file" multiple x-ref="picker" style="display:none" @change="upload($event.target.files); $event.target.value=''">
-      <textarea rows="1" x-model="draft" x-ref="draft" :placeholder="busy > 0 ? 'Tell the agent something while it works…' : 'Message the agent…'" @input="grow($event.target)"
-        @keydown.enter="if(!$event.shiftKey){$event.preventDefault();send()}" @paste="onPaste($event)"></textarea>
+      <textarea rows="1" x-model="draft" x-ref="draft" :placeholder="busy > 0 ? 'Add something while the agent works…' : 'Message Mind-wire…'" @input="grow($event.target)"
+        @keydown.enter="if(!$event.shiftKey){$event.preventDefault();send()}" @paste="onPaste($event)" aria-label="Message"></textarea>
       <div class="bar">
-        <button class="tool" @click="$refs.picker.click()" title="Attach images, audio, video or documents"><svg viewBox="0 0 24 24"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.8 1.8 0 0 1-2.6-2.6l8.2-8.2"/></svg></button>
-        <button class="tool" :class="recording && 'rec'" @click="toggleRecord()" :title="recording ? 'Stop recording' : 'Record a voice message'"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
-        <span class="hint" x-text="hint()"></span>
-        <button class="send stop" x-show="busy>0" @click="stop()" title="Stop"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>
-        <button class="send" @click="send()" :disabled="busy<0 || uploading || recording || (!draft.trim() && !pending.length)" title="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+        <button class="tool" @click="$refs.picker.click()" aria-label="Attach files" data-tip="Attach files" :data-tip-sub="attachTip()">
+          <svg viewBox="0 0 24 24"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.8 1.8 0 0 1-2.6-2.6l8.2-8.2"/></svg></button>
+        <button class="tool" :class="recording && 'rec'" @click="toggleRecord()" :aria-label="recording ? 'Stop recording' : 'Voice message'" :data-tip="recording ? 'Stop recording' : 'Voice message'" :data-tip-sub="recording ? 'The recording is attached to your message' : 'Record here; it is attached to your message'">
+          <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+        <button class="tool" :class="coding && 'on'" @click="coding=!coding" :aria-pressed="coding" aria-label="Coding mode" :data-tip="coding ? 'Coding mode is on' : 'Coding mode'" data-tip-sub="For your next task only: a larger context, more turns and longer tool results. Goes back to normal afterwards.">
+          <svg viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14"/></svg></button>
+        <template x-if="setup">
+          <span class="modelbar">
+            <label class="pick" data-tip="Model" data-tip-sub="The model the agent answers with. Change the list in Settings.">
+              <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M9.5 9.5h5v5h-5zM9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg>
+              <select class="mini" x-model="setup.agent.model" @change="setRole()" aria-label="Model">
+                <template x-for="m in modelsOf('chat')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===setup.agent.model"></option></template></select></label>
+            <label class="pick" x-show="effortsOf(setup.agent.model).length" data-tip="Thinking" data-tip-sub="How long the model thinks before it answers: more is slower but more careful">
+              <svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.4 1 1.1 1 1.9V16h5v-.2c0-.8.4-1.5 1-1.9A6 6 0 0 0 12 3z"/></svg>
+              <select class="mini" x-model="setup.agent.effort" @change="setRole()" aria-label="Thinking level">
+                <option value="">default</option>
+                <template x-for="e in effortsOf(setup.agent.model)" :key="e"><option :value="e" x-text="e" :selected="e===setup.agent.effort"></option></template></select></label>
+            <template x-if="credit(setup.agent.model)"><span class="credit" :class="creditClass(credit(setup.agent.model))" data-tip="Credit" :data-tip-sub="credit(setup.agent.model).detail + ' · click to refresh'" x-text="credit(setup.agent.model).text" @click="loadCredits(true)"></span></template>
+          </span>
+        </template>
+        <span style="flex:1"></span>
+        <button class="send stop" x-show="busy>0" @click="stop()" aria-label="Stop" data-tip="Stop" data-tip-sub="Stops the task. What it did so far is kept."><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>
+        <button class="send" @click="send()" :disabled="busy<0 || uploading || recording || (!draft.trim() && !pending.length)" aria-label="Send" data-tip="Send" data-tip-sub="Shift+Enter for a new line" data-kbd="Enter"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
       </div>
     </div></div>
+    <div class="ideas" x-show="!chat.length">
+      <template x-for="s in ideas" :key="s.t">
+        <button class="idea" @click="useIdea(s)"><svg viewBox="0 0 24 24" x-html="s.i"></svg><span class="it"><b x-text="s.t"></b><small x-text="s.d"></small></span></button>
+      </template>
+    </div>
   </div>
 
   <aside class="side" x-show="showSide" x-cloak><div class="sidecard">
     <div class="row"><h2 style="flex:1" x-text="side.run ? 'Memory for answer #' + side.run : 'Memory for this answer'"></h2>
-      <button class="tool" @click="toggleSide()" title="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+      <button class="tool" @click="toggleSide()" aria-label="Close" data-tip="Close" data-kbd="Alt M"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
     <p class="sub">Only the memories this answer used or wrote, not the whole graph.</p>
     <div class="legend">
       <span><i style="background:var(--m-recalled)"></i>in starting context</span>
@@ -228,7 +281,7 @@
   <div class="row" style="margin-bottom:12px">
     <div class="seg"><template x-for="v in [['graph','Graph'],['list','List']]">
       <button :class="memView===v[0] && 'on'" @click="setMem(v[0])" x-text="v[1]"></button></template></div>
-    <span class="muted small" style="flex:1" x-text="graphCount + ' memories'"></span>
+    <span class="muted small" style="flex:1" x-text="memView==='graph' ? (graphLoaded ? num(graphTotal) + ' memories' + (graphTotal > graphCount ? ' · the ' + num(graphCount) + ' most recently changed are shown' : '') : '') : (memKinds.length ? num(memAll()) + ' memories' : '')"></span>
     <button class="btn" @click="newNode()">New memory</button>
   </div>
   <div class="card" x-show="memView==='list'">
@@ -248,7 +301,8 @@
         <span class="mtxt">
           <span class="mtitle"><b x-text="n.title"></b>
             <span class="tag" x-text="n.kind"></span>
-            <span class="tag warn" x-show="n.status!=='active'" x-text="n.status"></span>
+            <span class="tag ok" x-show="n.kind==='thread' && n.status==='active'">open</span>
+            <span class="tag" :class="n.status==='closed' ? 'ok' : 'warn'" x-show="n.status!=='active'" x-text="n.status"></span>
             <span class="tag" x-show="n.review && n.review!=='done'" x-text="n.review==='pending' ? 'mind-wire is reviewing' : 'unchecked'"></span></span>
           <span class="mbody" x-text="n.body"></span>
         </span>
@@ -282,7 +336,7 @@
     </div>
     <div class="graphwrap">
       <canvas x-ref="canvas"></canvas>
-      <div class="graphempty" x-show="!graphCount">No memories yet. Tell the agent something worth remembering.</div>
+      <div class="graphempty" x-show="graphLoaded && !graphCount">No memories yet. Tell the agent something worth remembering.</div>
     </div>
   </div>
 </section>
@@ -861,7 +915,7 @@
         <button class="tool" @click="node=null"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
       <div class="row"><input x-model="node.node.kind" placeholder="Kind" :disabled="!!node.node.id" style="width:130px">
-        <select x-model="node.node.status" x-show="node.node.id"><option>active</option><option>superseded</option></select></div>
+        <select x-model="node.node.status" x-show="node.node.id"><option x-text="node.node.kind==='thread' ? 'active (open)' : 'active'" value="active"></option><option>superseded</option><option x-show="node.node.kind==='thread' || node.node.status==='closed'">closed</option></select></div>
       <input x-model="node.node.title" placeholder="Title" style="width:100%;margin:8px 0">
       <textarea rows="7" x-model="node.node.body" placeholder="Details"></textarea>
       <div class="small muted" x-show="node.node.meta" x-text="'Meta: ' + node.node.meta"></div>

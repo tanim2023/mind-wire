@@ -301,7 +301,11 @@ func (g *lbGraph) view(f GraphFilter) (string, error) {
 	if !f.Dead {
 		cond = append(cond, "n.status = 'active'")
 	}
-	for _, k := range [][2]string{{f.Kind, "="}, {f.NotKind, "<>"}} {
+	pairs := [][2]string{{f.Kind, "="}}
+	for _, k := range strings.Split(f.NotKind, ",") {
+		pairs = append(pairs, [2]string{strings.TrimSpace(k), "<>"})
+	}
+	for _, k := range pairs {
 		if k[0] == "" {
 			continue
 		}

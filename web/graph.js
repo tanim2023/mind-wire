@@ -7,6 +7,9 @@ class MindGraph {
     this.nodes = []; this.edges = []; this.byId = new Map();
     this.pan = {x: 0, y: 0}; this.zoom = 1; this.alpha = 0; this.pulses = []; this.lit = new Set();
     this.hover = null; this.drag = null; this.raf = 0;
+    this.pointer = null;   // where the pointer is while it is over the picture: the picture holds still for it
+    this.fitting = false;  // fit() was asked for: the view moves to show everything even under the pointer
+    this.sig = '';         // what setData was last given, to tell a real change from a repeat
     this.tip = document.createElement('div'); this.tip.className = 'tip'; this.tip.style.display = 'none';
     document.body.appendChild(this.tip);
     this.adj = new Map(); this.match = null; this.hudText = ''; this.sprites = new Map(); this.hidden = false;
@@ -39,6 +42,14 @@ class MindGraph {
     this.kick(0.05);
   }
   setData(nodes, edges) {
+    // A reload that changes nothing (the side graph is fetched again after every tool call) must not set the
+    // picture moving: that would pull the nodes away from the pointer and undo the user's zoom.
+    const sig = nodes.map(n => n.id + ':' + (n.how || '') + ':' + n.status + ':' + n.title).join('|') + '#' + edges.map(e => e.src + '>' + e.dst + ':' + e.rel).join('|');
+    if (sig === this.sig) {
+      for (const n of nodes) { const o = this.byId.get(n.id); if (o) Object.assign(o, n, {deg: o.deg, r: o.r}); }
+      return;
+    }
+    this.sig = sig;
     const old = this.byId; this.byId = new Map();
     const ids = new Set(nodes.map(n => n.id));
     this.edges = edges.filter(e => ids.has(e.src) && ids.has(e.dst));
@@ -73,13 +84,17 @@ class MindGraph {
     this.pulses = this.pulses.filter(p => now - p.t < 1600);   // before drawing: an expired pulse would draw at full strength
     if (this.hidden) return;   // not on screen: no physics, no drawing until resize() sees it again
     if (this.alpha > 0.004) this.tick();
-    if (this.auto && !this.free && this.nodes.length && this.w) {   // ease the view towards showing every node
+    else this.fitting = false;
+    // ease the view towards showing every node, but not while the pointer is over the picture: then the view holds
+    // still, so what is under the pointer stays there (unless fit() was asked for)
+    if (this.auto && !this.free && (!this.pointer || this.fitting) && this.nodes.length && this.w) {
       let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
       for (const n of this.nodes) { x0 = Math.min(x0, n.x); x1 = Math.max(x1, n.x); y0 = Math.min(y0, n.y); y1 = Math.max(y1, n.y); }
       const z = Math.min(1.8, (this.w - 130) / Math.max(x1 - x0, 1), (this.h - 80) / Math.max(y1 - y0, 1));
       this.zoom += (z - this.zoom) * 0.15;
       this.pan.x += (-(x0 + x1) / 2 * this.zoom - this.pan.x) * 0.15; this.pan.y += (-(y0 + y1) / 2 * this.zoom - 6 - this.pan.y) * 0.15;
     }
+    if (this.pointer && !this.drag) this.point(this.pointer);   // nodes moved: what is under the pointer may have changed
     this.draw();
     if (this.alpha > 0.004 || this.pulses.length) this.raf = requestAnimationFrame(() => this.frame());
   }
@@ -114,7 +129,7 @@ class MindGraph {
       p.vx += dx * f; p.vy += dy * f; q.vx -= dx * f; q.vy -= dy * f;
     }
     for (const p of N) {
-      if (this.drag && this.drag.node === p) { p.vx = p.vy = 0; continue; }
+      if ((this.drag && this.drag.node === p) || p === this.hover) { p.vx = p.vy = 0; continue; }   // held, or pointed at: it stays put
       p.vx *= 0.82; p.vy *= 0.82; p.x += p.vx; p.y += p.vy;
     }
     this.alpha *= 0.985;
@@ -225,7 +240,7 @@ class MindGraph {
   bind() {
     const c = this.c;
     c.addEventListener('pointerdown', ev => {
-      const n = this.at(ev);
+      const n = this.at(ev) || this.hover;   // the node that was lit up under the pointer counts, even if it just slid a little
       this.drag = {node: n, x: ev.clientX, y: ev.clientY, moved: false};
       c.setPointerCapture(ev.pointerId); c.style.cursor = 'grabbing';
     });
@@ -239,25 +254,15 @@ class MindGraph {
         this.tip.style.display = 'none';
         return;
       }
-      const n = this.at(ev);
-      if (n !== this.hover) { this.hover = n; this.kick(0.01); }
-      c.style.cursor = n ? 'pointer' : 'grab';
-      if (n) {
-        this.tip.replaceChildren();
-        const b = document.createElement('b'); b.textContent = n.title;
-        const s = document.createElement('span');
-        s.textContent = '#' + n.id + ' · ' + n.kind + ' · written by ' + (n.created_by === 'user' ? 'you' : n.created_by) + (n.status !== 'active' ? ' · superseded' : '') + (n.body ? ' — ' + n.body : '');
-        this.tip.append(b, s);
-        this.tip.style.display = 'block';
-        this.tip.style.left = Math.min(ev.clientX + 14, innerWidth - 310) + 'px'; this.tip.style.top = ev.clientY + 14 + 'px';
-      } else this.tip.style.display = 'none';
+      this.pointer = {clientX: ev.clientX, clientY: ev.clientY};
+      this.point(this.pointer);
     });
     c.addEventListener('pointerup', () => {
       const d = this.drag; this.drag = null; c.style.cursor = 'grab';
       if (d && !d.moved && d.node && this.onClick) this.onClick(d.node.id);
     });
     c.addEventListener('dblclick', ev => { if (!this.at(ev)) this.fit(); });
-    c.addEventListener('pointerleave', () => { this.hover = null; this.tip.style.display = 'none'; this.kick(0.01); });
+    c.addEventListener('pointerleave', () => { this.pointer = null; this.hover = null; this.tip.style.display = 'none'; this.kick(0.01); });
     c.addEventListener('wheel', ev => {
       ev.preventDefault();
       const r = c.getBoundingClientRect(), mx = ev.clientX - r.left - this.w / 2, my = ev.clientY - r.top - this.h / 2;
@@ -266,7 +271,23 @@ class MindGraph {
       this.zoom = z; this.free = true; this.kick(0.01);
     }, {passive: false});
   }
-  fit() { this.pan = {x: 0, y: 0}; this.zoom = 1; this.free = false; this.kick(0.3); }
+  // point finds the node under the pointer, lights it and shows its card
+  point(ev) {
+    const n = this.at(ev), moved = n !== this.hover;
+    if (moved) { this.hover = n; this.kick(0.01); }
+    this.c.style.cursor = n ? 'pointer' : 'grab';
+    if (!n) { this.tip.style.display = 'none'; return; }
+    if (moved || this.tip.style.display === 'none') {
+      this.tip.replaceChildren();
+      const b = document.createElement('b'); b.textContent = n.title;
+      const s = document.createElement('span');
+      s.textContent = '#' + n.id + ' · ' + n.kind + ' · written by ' + (n.created_by === 'user' ? 'you' : n.created_by) + (n.status !== 'active' ? ' · superseded' : '') + (n.body ? ' — ' + n.body : '');
+      this.tip.append(b, s);
+      this.tip.style.display = 'block';
+    }
+    this.tip.style.left = Math.min(ev.clientX + 14, innerWidth - 310) + 'px'; this.tip.style.top = ev.clientY + 14 + 'px';
+  }
+  fit() { this.pan = {x: 0, y: 0}; this.zoom = 1; this.free = false; this.fitting = true; this.kick(0.3); }
   zoomBy(k) {
     const z = Math.min(4, Math.max(0.25, this.zoom * k));
     this.pan.x *= z / this.zoom; this.pan.y *= z / this.zoom; this.zoom = z; this.free = true; this.kick(0.01);

@@ -16,9 +16,12 @@ import (
 
 func TestSpeakableDropsWhatCannotBeRead(t *testing.T) {
 	got := speakable("## Result\n\nIt **works**, see [the docs](https://x.test/a) or https://y.test.\n\n```go\nfmt.Println(1)\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- first\n- second `x`")
-	want := "Result\nIt works, see the docs or\nfirst\nsecond x"
+	want := "Result\nIt works, see the docs or\n" + spokenSkip + "\nfirst\nsecond x"
 	if got != want {
 		t.Fatalf("speakable = %q, want %q", got, want)
+	}
+	if got := speakable("Here is the script.\n\n```sh\nls\n```\n\nRun it once."); got != "Here is the script.\n"+spokenSkip+"\nRun it once." {
+		t.Fatalf("a code block is announced, not read: %q", got)
 	}
 	if long := speakable(strings.Repeat("One sentence here. ", 400)); len(long) > maxSpeechText || !strings.HasSuffix(long, ".") {
 		t.Fatalf("a long text was cut to %d characters ending %q", len(long), long[len(long)-10:])

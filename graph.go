@@ -27,8 +27,8 @@ type GraphNode struct {
 
 // GraphFilter narrows a vector search inside the index.
 type GraphFilter struct {
-	Kind, NotKind string
-	Dead          bool // include superseded nodes
+	Kind, NotKind string // NotKind: one kind, or several separated by commas
+	Dead          bool   // include superseded nodes and closed threads
 }
 
 type GraphIndex interface {
@@ -81,17 +81,21 @@ func (m *Memory) graphState() (state, detail string) {
 	if openGraph == nil {
 		return "ok", "not built in: memory search scans the vectors in RAM (fine up to some tens of thousands of memories)"
 	}
+	scan := "scans the vectors in RAM"
+	if !m.vecsHeld.Load() {
+		scan = "reads every vector from the database, which is slower"
+	}
 	if !m.gmu.TryLock() {
-		return "warn", "busy building, memory search scans the vectors in RAM until it is ready"
+		return "warn", "busy building, memory search " + scan + " until it is ready"
 	}
 	g := m.g
 	m.gmu.Unlock()
 	e, _ := m.gerr.Load().(string)
 	if g == nil {
-		return "warn", "could not be opened, memory search scans the vectors in RAM instead. " + e
+		return "warn", "could not be opened, memory search " + scan + " instead. " + e
 	}
 	if !m.gready.Load() {
-		return "warn", g.Name() + ": being built from the database, memory search scans the vectors in RAM until it is ready"
+		return "warn", g.Name() + ": being built from the database, memory search " + scan + " until it is ready"
 	}
 	var nodes, edges int
 	m.app.db.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&nodes)
@@ -158,7 +162,8 @@ func removeGraphFiles(path string) {
 
 // graphStart opens the index and brings it in line with SQLite. A small difference (the normal case: nothing,
 // or a few writes lost in a crash) is fixed at once; a large one (first start, a copied data folder) is built
-// in the background while search uses the vectors in RAM.
+// in the background. Meanwhile search compares the query with every vector: held in RAM when memory is small,
+// read from SQLite row by row when it is large, so a large memory never has all its vectors in RAM at once.
 func (m *Memory) graphStart() {
 	if openGraph != nil {
 		// The engine can crash the whole process on an index file that was left half-written, and such a crash
@@ -203,7 +208,7 @@ func (m *Memory) graphStart() {
 		log.Printf("graph index: %s ready (%d changes applied)", m.g.Name(), len(nodes)+len(edges))
 		return
 	}
-	m.load(true)
+	m.load(m.inRAM.Load())
 	go func() {
 		t0 := time.Now()
 		log.Printf("graph index: building from the database (%d memories, %d connections)...", len(nodes), len(edges))
@@ -378,7 +383,7 @@ func (m *Memory) mirrorEdge(src, dst int64, rel string) {
 
 // ---------- read-only Cypher for mind-wire ----------
 
-const graphSchemaText = `(:Memory {id, kind, title, body, status, created_by, updated_at})-[:LINK {rel, created_by}]->(:Memory). status is 'active' or 'superseded'. rel is the relation name, e.g. 'works_at'.`
+const graphSchemaText = `(:Memory {id, kind, title, body, status, created_by, updated_at})-[:LINK {rel, created_by}]->(:Memory). status is 'active', 'superseded', or for a thread (kind 'thread') 'closed'. rel is the relation name, e.g. 'works_at'.`
 
 var cypherString = regexp.MustCompile(`'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"`)
 var cypherBanned = regexp.MustCompile(`(?i)\b(create|merge|set|delete|detach|remove|drop|alter|copy|load|install|uninstall|attach|export|import|use|call|begin|commit|rollback|checkpoint)\b`)

@@ -22,10 +22,11 @@ var builtinKinds = [][2]string{
 	{"skill", "a proven way to do a task in the shell: the exact commands and the pitfalls"},
 	{"rule", "what you must always or never do; store one when the user corrects how you work"},
 	{"task_state", "where an unfinished task stands, so it can continue from a fresh context"},
+	{"thread", "something left open with the user (a question to answer, a step to take, a follow-up); close it when done"},
 }
 
 // fixedKinds have a job in the program itself and cannot be renamed away.
-var fixedKinds = map[string]bool{"skill": true, "rule": true, "task_state": true, "working_state": true}
+var fixedKinds = map[string]bool{"skill": true, "rule": true, "task_state": true, "thread": true, "working_state": true}
 
 // kinds returns the approved kinds with their meanings. The first time, every kind already in memory is taken
 // as approved (without a meaning), so an existing memory is not questioned all at once.

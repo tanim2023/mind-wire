@@ -84,7 +84,8 @@ func defaultVoice(model string) string {
 
 var (
 	spFence  = regexp.MustCompile("(?s)```.*?(```|$)")
-	spTable  = regexp.MustCompile(`(?m)^\s*\|.*\|\s*$`)
+	spTable  = regexp.MustCompile(`(?m)(^[ \t]*\|.*\|[ \t]*$\n?)+`)
+	spSkips  = regexp.MustCompile(`(?:\s*` + spSkipMark + `)+\s*`)
 	spImage  = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
 	spLink   = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
 	spURL    = regexp.MustCompile(`https?://\S+`)
@@ -95,17 +96,24 @@ var (
 	spLines  = regexp.MustCompile(`\s*\n\s*`)
 )
 
-// speakable turns a chat answer into text worth listening to: no code, tables, links or markup, and not longer
-// than a few minutes of speech.
+// spokenSkip is said in place of a code block or a table: the listener is told there is something to look at.
+const (
+	spokenSkip = "Please check the text for this part."
+	spSkipMark = "\x00" // stands for it until the markup is gone, so the sentence itself is not touched
+)
+
+// speakable turns a chat answer into text worth listening to: no links or markup, a short sentence in place of
+// each code block and table, and not longer than a few minutes of speech.
 func speakable(text string) string {
-	text = spFence.ReplaceAllString(text, "\n")
-	text = spTable.ReplaceAllString(text, "")
+	text = spFence.ReplaceAllString(text, "\n"+spSkipMark+"\n")
+	text = spTable.ReplaceAllString(text, spSkipMark+"\n")
 	text = spImage.ReplaceAllString(text, "")
 	text = spLink.ReplaceAllString(text, "$1")
 	text = spURL.ReplaceAllString(text, "")
 	text = spRule.ReplaceAllString(text, "")
 	text = spHead.ReplaceAllString(text, "")
 	text = spMark.ReplaceAllString(text, "")
+	text = spSkips.ReplaceAllString(text, "\n"+spokenSkip+"\n") // blocks that follow each other are announced once
 	text = spSpaces.ReplaceAllString(text, " ")
 	text = strings.TrimSpace(spLines.ReplaceAllString(text, "\n"))
 	if r := []rune(text); len(r) > maxSpeechText {

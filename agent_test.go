@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -211,17 +212,27 @@ func TestKindsAreProposedThenDecided(t *testing.T) {
 	}
 }
 
-func TestRulesAreInEveryContext(t *testing.T) {
+// A pinned rule is in every context, by name only; a rule without a scope is a memory like any other.
+func TestPinnedRulesAreInEveryContext(t *testing.T) {
 	a := newTestApp(t, nil)
 	ctx := context.Background()
-	if _, _, err := a.mem.Add(ctx, "rule", "Never delete files outside the workspace", "the user lost a folder once", "", 0, "mindwire"); err != nil {
+	if _, _, err := a.mem.Add(ctx, "rule", "Never delete files outside the workspace", "the user lost a folder once", `{"scope":"always"}`, 0, "mindwire"); err != nil {
 		t.Fatal(err)
 	}
-	r := a.startRun("web", "what is the weather like", "agent")
-	msgs := a.buildContext(ctx, r, "what is the weather like")
+	if _, _, err := a.mem.Add(ctx, "rule", "Quote prices with the shop stock page", "the front page is stale", "", 0, "mindwire"); err != nil {
+		t.Fatal(err)
+	}
+	r := a.startRun("web", "translate good morning into Portuguese", "agent")
+	msgs := a.buildContext(ctx, r, "translate good morning into Portuguese")
 	sys := msgs[0].Content
-	if !strings.Contains(sys, "RULES") || !strings.Contains(sys, "Never delete files outside the workspace: the user lost a folder once") {
-		t.Errorf("a rule must be in the context whatever the prompt is about:\n%s", sys)
+	if !strings.Contains(sys, "Never delete files outside the workspace (pinned)") {
+		t.Errorf("a pinned rule must be in the context whatever the prompt is about:\n%s", sys)
+	}
+	if strings.Contains(sys, "the user lost a folder once") {
+		t.Errorf("a pinned rule comes by name only:\n%s", sys)
+	}
+	if strings.Contains(sys, "Quote prices") {
+		t.Errorf("a rule without a scope comes only when it matches:\n%s", sys)
 	}
 	if !strings.Contains(sys, "MEMORY KINDS") || !strings.Contains(sys, "rule (what you must always or never do") {
 		t.Errorf("the kinds in use should be listed:\n%s", sys)
@@ -390,8 +401,8 @@ func TestBashCallsCanBeNamed(t *testing.T) {
 	if got := toolLabel("bash", `{"command":"npm run dev","name":"  website   dev "}`); got != "website dev" {
 		t.Errorf("label = %q", got)
 	}
-	if toolLabel("bash", `{"command":"ls"}`) != "" || toolLabel("add_memory", `{"name":"x"}`) != "" {
-		t.Error("no label without a name, and none for other tools")
+	if toolLabel("bash", `{"command":"ls  -la"}`) != "ls -la" || toolLabel("shell", `{"stop":3}`) != "stop #3" || toolLabel("add_memory", `{"name":"x"}`) != "" {
+		t.Error("without a name the label is the command, and other tools have none")
 	}
 }
 
@@ -506,5 +517,52 @@ func TestSilentModelIsGivenUpOn(t *testing.T) {
 	ans, _, err := app.Handle("web", "hello")
 	if err == nil || !strings.Contains(err.Error(), "sent nothing") || time.Since(t0) > 4*time.Second {
 		t.Fatalf("err = %v after %v (answer %q)", err, time.Since(t0), ans)
+	}
+}
+
+// Coding mode is asked for with one prompt ("/code" in front, or the button on the page) and holds for that task
+// only: the prompt loses the prefix, the system prompt gains the coding instructions, and the limits are wider.
+func TestCodingMode(t *testing.T) {
+	for in, want := range map[string]string{"/code fix the test": "fix the test", "  /code\nfix it": "fix it"} {
+		if got, on := codingPrefix(in); !on || got != want {
+			t.Errorf("codingPrefix(%q) = %q, %v", in, got, on)
+		}
+	}
+	for _, in := range []string{"/code", "/codex is a tool", "what does /code do"} {
+		if got, on := codingPrefix(in); on || got != in {
+			t.Errorf("codingPrefix(%q) must leave the prompt alone, got %q, %v", in, got, on)
+		}
+	}
+	var mu sync.Mutex
+	var bodies []string
+	a := newTestApp(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		stream(w, true, "done")
+	})
+	a.cfg.CodingContextTokens, a.cfg.CodingMaxSteps, a.cfg.CodingTokenBudget = 100000, 50, 900000
+	if _, _, err := a.Handle("web", "/code rename the helper"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.Handle("web", "what time is it"); err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("want 2 model calls, got %d", len(bodies))
+	}
+	if !strings.Contains(bodies[0], "CODING MODE") || strings.Contains(bodies[0], "/code rename") {
+		t.Errorf("a /code prompt must get the coding instructions and lose its prefix")
+	}
+	if strings.Contains(bodies[1], "CODING MODE") {
+		t.Errorf("the prompt after a coding task must be a normal one again")
+	}
+	on, off := &Run{Coding: true}, &Run{}
+	if a.contextTokens(on) != 100000 || a.maxSteps(on) != 50 || a.tokenBudget(on) != 900000 {
+		t.Errorf("coding limits: %d %d %d", a.contextTokens(on), a.maxSteps(on), a.tokenBudget(on))
+	}
+	if a.contextTokens(off) != 24000 || a.maxSteps(off) != 6 || a.tokenBudget(off) != 200000 {
+		t.Errorf("normal limits: %d %d %d", a.contextTokens(off), a.maxSteps(off), a.tokenBudget(off))
 	}
 }

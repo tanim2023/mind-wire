@@ -91,7 +91,7 @@ func (m *Memory) Audit() string {
 		`SELECT id, kind, title FROM nodes n WHERE status='active' AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.src=n.id OR e.dst=n.id) ORDER BY id`, node)
 	section("Connections that touch a superseded memory (remove them, or point them at the memory that replaced it)",
 		`SELECT e.src, e.dst, e.rel, CASE WHEN a.status!='active' THEN a.id ELSE b.id END AS old FROM edges e
-		 JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst WHERE a.status!='active' OR b.status!='active' ORDER BY e.src, e.dst`,
+		 JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst WHERE a.status='superseded' OR b.status='superseded' ORDER BY e.src, e.dst`,
 		func(r map[string]any) string {
 			return fmt.Sprintf("#%v -[%v]-> #%v   (#%v is superseded)", r["src"], r["rel"], r["dst"], r["old"])
 		})

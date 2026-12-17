@@ -24,7 +24,7 @@ type ToolDef struct {
 }
 
 var agentTools = []string{"search_memory", "add_memory", "update_memory", "search_history", "reminder", "bash"}
-var mindwireTools = []string{"search_memory", "add_memory", "update_memory", "read_run", "set_working_state", "rate_memory", "review_kind"}
+var mindwireTools = []string{"search_memory", "add_memory", "update_memory", "read_run", "read_message", "set_working_state", "rate_memory", "review_kind"}
 
 // mwTools is mind-wire's tool list: with the graph index it can also ask the graph questions in Cypher.
 func (a *App) mwTools() []string {
@@ -187,11 +187,17 @@ func (a *App) schemas(names []string) []json.RawMessage {
 	return out
 }
 
+// toolCanon is a tool's real name: models sometimes call a tool by another common name (shell for bash).
+func toolCanon(name string) string {
+	if alias, ok := toolAlias[name]; ok {
+		return alias
+	}
+	return name
+}
+
 // Execute runs one tool call and returns the result text, a success flag and the tool's real name.
 func (a *App) Execute(ctx context.Context, r *Run, name, argsJSON string, allowed []string) (string, bool, string) {
-	if alias, ok := toolAlias[name]; ok {
-		name = alias
-	}
+	name = toolCanon(name)
 	ok := false
 	for _, n := range allowed {
 		ok = ok || n == name
@@ -223,7 +229,7 @@ func (a *App) initTools() {
 	a.tools = map[string]*ToolDef{}
 
 	a.reg("search_memory", "Search your long-term memory (facts, people, projects, skills) by meaning and keywords. Returns the best matches with a match score and their connections. Give node_ids instead of a query to walk the connections outward from those nodes. To look over the whole of memory give list=true (every memory as one line, optionally one kind), and to find what needs tidying give audit=true (unconnected memories, connections to superseded ones, duplicates).",
-		`{"type":"object","properties":{"query":{"type":"string"},"min_score":{"type":"integer","description":"lowest match score to return, 0-100, default 50"},"top":{"type":"integer","description":"how many matches, default 5, max 20"},"kind":{"type":"string","description":"optional: only this kind, e.g. skill, rule, fact, preference, person, project, task_state"},"node_ids":{"type":"array","items":{"type":"integer"},"description":"walk the graph from these nodes instead of searching"},"depth":{"type":"integer","description":"hops to follow from node_ids, default 2, max 4"},"include_superseded":{"type":"boolean"},"list":{"type":"boolean","description":"list every memory as one line instead of searching; kind and include_superseded apply"},"page":{"type":"integer","description":"page of the list, default 1"},"audit":{"type":"boolean","description":"report what in the graph looks out of order"}}}`,
+		`{"type":"object","properties":{"query":{"type":"string"},"min_score":{"type":"integer","description":"lowest match score to return, 0-100, default 50"},"top":{"type":"integer","description":"how many matches, default 5, max 20"},"kind":{"type":"string","description":"optional: only this kind, e.g. skill, rule, fact, preference, person, project, task_state, thread"},"node_ids":{"type":"array","items":{"type":"integer"},"description":"walk the graph from these nodes instead of searching"},"depth":{"type":"integer","description":"hops to follow from node_ids, default 2, max 4"},"include_superseded":{"type":"boolean","description":"also superseded memories and closed threads"},"list":{"type":"boolean","description":"list every memory as one line instead of searching; kind and include_superseded apply"},"page":{"type":"integer","description":"page of the list, default 1"},"audit":{"type":"boolean","description":"report what in the graph looks out of order"}}}`,
 		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
 			if ids := idList(args["node_ids"]); len(ids) > 0 {
 				return a.mem.Traverse(ids, iArg(args, "depth", 2), sArg(args, "relation")), nil
@@ -260,12 +266,12 @@ func (a *App) initTools() {
 			return sb.String(), nil
 		})
 
-	a.reg("add_memory", "Store new memories and/or connections. A node has a name (short, specific, self-contained), a description (the details), a kind (fact, preference, person, project, decision, skill, rule, task_state, or a new kind of your own when none fits) and optional meta data. A connection joins two nodes by id, or by the ref of a node created in the same call. A node that already exists is not duplicated: its id is returned so you can update it.",
-		`{"type":"object","properties":{"nodes":{"type":"array","items":{"type":"object","properties":{"ref":{"type":"string","description":"temporary name to use in connections"},"kind":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"meta":{"type":"object","description":"optional extra fields, e.g. date, source, importance"}},"required":["name"]}},"connections":{"type":"array","items":{"type":"object","properties":{"from":{"description":"node id or ref"},"to":{"description":"node id or ref"},"relation":{"type":"string","description":"e.g. works_at, part_of, caused_by, prefers, contradicts"}},"required":["from","to","relation"]}}}}`,
+	a.reg("add_memory", "Store new memories and/or connections. A node has a name (short, specific, self-contained), a description (the details), a kind (fact, preference, person, project, decision, skill, rule, task_state, thread, or a new kind of your own when none fits) and optional meta data. A thread is something left open with the user; it starts open and is closed with update_memory status 'closed'; meta {\"due\":\"YYYY-MM-DD\"} if it has a date. A rule is found by meaning when it matches a request or a command; give it meta {\"scope\":\"always\"} only to pin it to every task, for the few that apply almost everywhere and that no request would match. A connection joins two nodes by id, or by the ref of a node created in the same call. A node that already exists is not duplicated: its id is returned so you can update it.",
+		`{"type":"object","properties":{"nodes":{"type":"array","items":{"type":"object","properties":{"ref":{"type":"string","description":"temporary name to use in connections"},"kind":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"meta":{"type":"object","description":"optional extra fields, e.g. date, source, importance; scope for a rule; due for a thread"}},"required":["name"]}},"connections":{"type":"array","items":{"type":"object","properties":{"from":{"description":"node id or ref"},"to":{"description":"node id or ref"},"relation":{"type":"string","description":"e.g. works_at, part_of, caused_by, prefers, contradicts"}},"required":["from","to","relation"]}}}}`,
 		toolAddMemory)
 
-	a.reg("update_memory", "Change existing memories and/or connections. For a node give its id, the fields to change, and a reason (the old version is kept in history; nothing is deleted). Set status to 'superseded' when a memory is no longer true. Connections are added, or removed with remove=true.",
-		`{"type":"object","properties":{"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"description":{"type":"string","description":"full new description"},"kind":{"type":"string"},"meta":{"type":"object"},"status":{"type":"string","enum":["active","superseded"]},"reason":{"type":"string","description":"why it changed"}},"required":["id","reason"]}},"connections":{"type":"array","items":{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"},"relation":{"type":"string"},"remove":{"type":"boolean"}},"required":["from","to","relation"]}}}}`,
+	a.reg("update_memory", "Change existing memories and/or connections. For a node give its id, the fields to change, and a reason (the old version is kept in history; nothing is deleted). Set status to 'superseded' when a memory is no longer true. A thread (kind thread) is closed with status 'closed' when it is done, answered or dropped, and reopened with status 'active'. Connections are added, or removed with remove=true.",
+		`{"type":"object","properties":{"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"description":{"type":"string","description":"full new description"},"kind":{"type":"string"},"meta":{"type":"object"},"status":{"type":"string","enum":["active","superseded","closed"],"description":"closed: only for a thread"},"reason":{"type":"string","description":"why it changed"}},"required":["id","reason"]}},"connections":{"type":"array","items":{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"},"relation":{"type":"string"},"remove":{"type":"boolean"}},"required":["from","to","relation"]}}}}`,
 		toolUpdateMemory)
 
 	a.reg("search_history", "Search the raw chat history by keywords: user messages, your answers and tool results. Or read one message in full with message_id.",
@@ -350,43 +356,94 @@ func (a *App) initTools() {
 			return "", fmt.Errorf("action must be add, list or cancel")
 		})
 
-	a.reg("bash", "Run a shell command in the workspace folder. This is your one tool for acting: files, Python (uv run), web requests (curl), git, and anything installed on the machine. Returns combined stdout and stderr. Give each call a short name that says what it is for: the user sees the name while the command runs.",
-		`{"type":"object","properties":{"command":{"type":"string"},"name":{"type":"string","description":"what this command is for, in two to four words, e.g. \"website dev\", \"browser run\", \"python test\", \"fetch prices\". Use the same name for the commands of one piece of work."},"timeout_seconds":{"type":"integer","description":"default 120, max 1800"}},"required":["command"]}`,
-		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
-			cmd := sArg(args, "command")
-			if cmd == "" {
-				return "", fmt.Errorf("command is required")
-			}
-			sh, err := a.shell()
-			if err != nil {
-				return "", err
-			}
-			to := time.Duration(min(max(iArg(args, "timeout_seconds", 120), 1), 1800)) * time.Second
-			return runCmd(ctx, to, a.cfg.Workspace, "", sh, "-c", cmd)
-		})
+	a.reg("bash", "Run a shell command in the workspace folder. This is your one tool for acting: files, Python (uv run), web requests (curl), git, and anything installed on the machine. Returns combined stdout and stderr. Give each call a short name that says what it is for: the user sees the name while the command runs. A command that does not end by itself (a dev server, a watcher, a long job you want to check on later) is started with background=true: the call returns at once, the output goes to a log file you read with tail or grep, and the command keeps running after your answer until it ends or is stopped. Never leave a command running with & or nohup: it would not be tracked, and the user could not see or stop it. At most 3 commands run at a time, 2 of them in the background, so stop a background command with stop=<id> when it is no longer needed.",
+		`{"type":"object","properties":{"command":{"type":"string"},"name":{"type":"string","description":"what this command is for, in two to four words, e.g. \"website dev\", \"browser run\", \"python test\", \"fetch prices\". Use the same name for the commands of one piece of work."},"timeout_seconds":{"type":"integer","description":"default 120, max 1800. For a background command: no limit unless you give one"},"background":{"type":"boolean","description":"start the command and do not wait for it"},"stop":{"type":"integer","description":"instead of a command: the id of a running command to stop"}},"required":["name"]}`,
+		toolBash)
 
 	// ---- mind-wire only ----
 
-	a.reg("read_run", "Read what the agent did in one run: every tool call in order, with its arguments, result and whether it failed. Use it for runs worth learning from.",
-		`{"type":"object","properties":{"run_id":{"type":"integer"}},"required":["run_id"]}`,
+	a.reg("read_run", "Read everything that happened in one run, in order: what the user wrote, what the agent said between steps, and every tool call with its arguments, result and whether it failed. A long part is shown by its start and its end; read_message with its #id gives it whole. A long run comes in pages: the last line says how to get the next one. Use it for runs worth learning from.",
+		`{"type":"object","properties":{"run_id":{"type":"integer"},"from":{"type":"integer","description":"step to start at, default 1"}},"required":["run_id"]}`,
 		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
 			id, ok := toID(args["run_id"])
 			if !ok {
 				return "", fmt.Errorf("run_id is required")
 			}
-			rows := a.q(`SELECT tool_name, tool_args, ok, content FROM messages WHERE run_id=? AND role='tool' ORDER BY id LIMIT 40`, id)
+			all := a.q(`SELECT id, role, content, tool_name, tool_args, ok, is_final FROM messages WHERE run_id=? AND role IN ('user','assistant','tool') ORDER BY id`, id)
+			rows := all[:0]
+			for _, t := range all { // an assistant turn that only called tools has no text of its own
+				if t["role"] == "tool" || strings.TrimSpace(fmt.Sprint(t["content"])) != "" {
+					rows = append(rows, t)
+				}
+			}
 			if len(rows) == 0 {
-				return "that run made no tool calls", nil
+				return "there is no run with that id", nil
+			}
+			from := max(iArg(args, "from", 1), 1)
+			if from > len(rows) {
+				return fmt.Sprintf("the run has %d steps", len(rows)), nil
 			}
 			var sb strings.Builder
-			for i, t := range rows {
-				st := "ok"
-				if t["ok"].(int64) == 0 {
-					st = "FAILED"
+			fmt.Fprintf(&sb, "run %d, %d steps\n", id, len(rows))
+			for i := from - 1; i < len(rows); i++ {
+				if sb.Len() > mwPageMax {
+					fmt.Fprintf(&sb, "[%d more steps: read_run with from=%d]\n", len(rows)-i, i+1)
+					break
 				}
-				fmt.Fprintf(&sb, "%d. %v %s\n   args: %s\n   result: %s\n", i+1, t["tool_name"], st, clip(fmt.Sprint(t["tool_args"]), 600), clip(strings.TrimSpace(fmt.Sprint(t["content"])), 600))
+				t := rows[i]
+				cut := func(s string) string {
+					return clipEnds(strings.TrimSpace(s), mwStepMax, fmt.Sprintf("; read_message %v shows all", t["id"]))
+				}
+				switch t["role"] {
+				case "tool":
+					st := "ok"
+					if fmt.Sprint(t["ok"]) == "0" {
+						st = "FAILED"
+					}
+					fmt.Fprintf(&sb, "%d. #%v %v %s\n   args: %s\n   result: %s\n", i+1, t["id"], t["tool_name"], st, cut(fmt.Sprint(t["tool_args"])), cut(fmt.Sprint(t["content"])))
+				case "user":
+					fmt.Fprintf(&sb, "%d. #%v the user wrote: %s\n", i+1, t["id"], cut(fmt.Sprint(t["content"])))
+				default:
+					who := "the agent said"
+					if fmt.Sprint(t["is_final"]) == "1" {
+						who = "the agent's answer"
+					}
+					fmt.Fprintf(&sb, "%d. #%v %s: %s\n", i+1, t["id"], who, cut(fmt.Sprint(t["content"])))
+				}
 			}
 			return sb.String(), nil
+		})
+
+	a.reg("read_message", "Read one message whole, by its #id: a chat message, or one step of a run (a tool call with its full arguments and result). Long text comes in pages: the last line says how to get the next one.",
+		`{"type":"object","properties":{"id":{"type":"integer"},"from":{"type":"integer","description":"character to start at, default 0"}},"required":["id"]}`,
+		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
+			id, ok := toID(args["id"])
+			if !ok {
+				return "", fmt.Errorf("id is required")
+			}
+			rows := a.q(`SELECT run_id, role, content, tool_name, tool_args, created_at FROM messages WHERE id=?`, id)
+			if len(rows) == 0 {
+				return "", fmt.Errorf("there is no message #%d", id)
+			}
+			m := rows[0]
+			head := fmt.Sprintf("#%d, %v, run %v, %v", id, m["role"], m["run_id"], m["created_at"])
+			text := fmt.Sprint(m["content"])
+			if m["role"] == "tool" {
+				head = fmt.Sprintf("#%d, tool call %v, run %v, %v", id, m["tool_name"], m["run_id"], m["created_at"])
+				text = "args: " + fmt.Sprint(m["tool_args"]) + "\nresult:\n" + text
+			}
+			rs := []rune(text)
+			from := min(max(iArg(args, "from", 0), 0), len(rs))
+			to := min(from+mwPageMax, len(rs))
+			out := head + "\n" + string(rs[from:to])
+			if from > 0 || to < len(rs) {
+				out += fmt.Sprintf("\n[characters %d to %d of %d", from, to, len(rs))
+				if to < len(rs) {
+					out += fmt.Sprintf("; read_message with from=%d for the next page", to)
+				}
+				out += "]"
+			}
+			return out, nil
 		})
 
 	a.reg("query_graph", "Ask the memory graph a question in Cypher (read-only), for what search_memory cannot answer: how two nodes are connected, nodes with no connections, the most connected nodes, counts by kind, nodes with the same name. Graph: "+graphSchemaText+" At most 60 rows come back, so count and group rather than list. Change memory with add_memory and update_memory, not here.",
@@ -424,7 +481,7 @@ func (a *App) initTools() {
 			return a.reviewKind(ctx, r, sArg(args, "kind"), sArg(args, "action"), sArg(args, "meaning"), sArg(args, "into"))
 		})
 
-	a.reg("set_working_state", "Replace the always-visible working state: current goals, open threads, pending follow-ups and key standing facts about the user. Keep it under 1200 characters.",
+	a.reg("set_working_state", "Replace the always-visible working state: current goals and key standing facts about the user. Open threads and follow-ups do not belong here: they are memories of kind thread. Keep it under 1200 characters.",
 		`{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}`,
 		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
 			text := clip(sArg(args, "text"), 2000)
@@ -616,14 +673,18 @@ func (a *App) reembedAll() {
 	ctx := context.Background()
 
 	a.db.Exec(`UPDATE nodes SET embedding=NULL`)
-	a.mem.gready.Store(false) // the index is rebuilt at the end; until then search uses the new vectors in RAM
+	// The index is rebuilt at the end. Until then search uses the vectors made so far: kept in RAM when memory is
+	// small, read back from SQLite when it is large.
+	a.mem.gready.Store(false)
 	a.mem.mu.Lock()
 	a.mem.vecs = map[int64][]float32{}
 	a.mem.mu.Unlock()
+	held := a.mem.vecsHeld.Load()
 
-	nodes := a.q(`SELECT id, kind, title, body FROM nodes ORDER BY id`)
+	var total int
+	a.db.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&total)
 	st.mu.Lock()
-	st.Total = len(nodes)
+	st.Total = total
 	st.mu.Unlock()
 	report := func(n int, err error) {
 		st.mu.Lock()
@@ -635,9 +696,15 @@ func (a *App) reembedAll() {
 		st.mu.Unlock()
 		a.hub.publish(Event{"type": "reembed", "done": done, "total": total, "error": e, "running": err == nil && done < total})
 	}
+	// the memories are read a batch at a time, so a large memory is never all in RAM at once
 	const batch = 16
-	for i := 0; i < len(nodes); i += batch {
-		part := nodes[i:min(i+batch, len(nodes))]
+	var last int64
+	for {
+		part := a.q(`SELECT id, kind, title, body FROM nodes WHERE id > ? ORDER BY id LIMIT ?`, last, batch)
+		if len(part) == 0 {
+			break
+		}
+		last = part[len(part)-1]["id"].(int64)
 		texts := make([]string, len(part))
 		for j, n := range part {
 			texts[j] = clip(nodeText(fmt.Sprint(n["kind"]), fmt.Sprint(n["title"]), fmt.Sprint(n["body"])), 6000)
@@ -655,7 +722,9 @@ func (a *App) reembedAll() {
 		for j, n := range part {
 			id := n["id"].(int64)
 			a.db.Exec(`UPDATE nodes SET embedding=? WHERE id=?`, vecToBlob(vecs[j]), id)
-			a.mem.vecs[id] = vecs[j]
+			if held {
+				a.mem.vecs[id] = vecs[j]
+			}
 		}
 		a.mem.mu.Unlock()
 		report(len(part), nil)
@@ -666,7 +735,7 @@ func (a *App) reembedAll() {
 	st.Running = false
 	st.mu.Unlock()
 	a.hub.publish(Event{"type": "reembed", "done": st.Total, "total": st.Total, "error": "", "running": false})
-	log.Printf("re-embedded %d memories with %s", len(nodes), sig)
+	log.Printf("re-embedded %d memories with %s", total, sig)
 }
 
 // The outbox is where the agent puts files for the user. sweepOutbox moves every file in it to sent/<sub>/ and

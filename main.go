@@ -32,16 +32,20 @@ type Config struct {
 	Shell            string  `json:"shell"`
 	MaxSteps         int     `json:"max_steps"`
 	ContextTokens    int     `json:"context_tokens"`
-	BackupKeep       int     `json:"backup_keep"`
-	RunTokenBudget   int     `json:"run_token_budget"`       // a run is told to wrap up after this many tokens (0 = no limit)
-	MindwireQuietSec int     `json:"mindwire_quiet_seconds"` // mind-wire waits for this much quiet after the last prompt
-	HistoryKeepDays  int     `json:"history_keep_days"`      // raw tool output older than this is trimmed (0 = keep forever)
-	RecallMinScore   int     `json:"recall_min_score"`       // lowest match score (0-100) for a memory or skill to be recalled
-	RecallTop        int     `json:"recall_top"`             // how many memories, and how many skills, go into a fresh context
-	SimFloor         float64 `json:"similarity_floor"`       // raw similarity the embedding model gives unrelated text; counts as a 0% match
-	HistoryExchanges int     `json:"history_exchanges"`      // past user+assistant exchanges shown in a fresh context
-	WhisperModel     string  `json:"whisper_model"`
-	GraphSearchMin   int     `json:"graph_search_min"` // below this many memories vector search runs in RAM, not through the graph index
+	// coding mode (one task at a time, see Run.Coding): the wider limits a task that reads and changes code needs
+	CodingContextTokens int     `json:"coding_context_tokens"`
+	CodingMaxSteps      int     `json:"coding_max_steps"`
+	CodingTokenBudget   int     `json:"coding_token_budget"`
+	BackupKeep          int     `json:"backup_keep"`
+	RunTokenBudget      int     `json:"run_token_budget"`       // a run is told to wrap up after this many tokens (0 = no limit)
+	MindwireQuietSec    int     `json:"mindwire_quiet_seconds"` // mind-wire waits for this much quiet after the last prompt
+	HistoryKeepDays     int     `json:"history_keep_days"`      // raw tool output older than this is trimmed (0 = keep forever)
+	RecallMinScore      int     `json:"recall_min_score"`       // lowest match score (0-100) for a memory or skill to be recalled
+	RecallTop           int     `json:"recall_top"`             // how many memories, and how many skills, go into a fresh context
+	SimFloor            float64 `json:"similarity_floor"`       // raw similarity the embedding model gives unrelated text; counts as a 0% match
+	HistoryExchanges    int     `json:"history_exchanges"`      // past user+assistant exchanges shown in a fresh context
+	WhisperModel        string  `json:"whisper_model"`
+	GraphSearchMin      int     `json:"graph_search_min"` // below this many memories vector search runs in RAM, not through the graph index
 }
 
 type App struct {
@@ -68,6 +72,7 @@ type App struct {
 	mwBatch    Event               // what mind-wire is reading in its current (or last) wake-up, for the live window
 	mwRun      atomic.Pointer[Run] // the mind-wire run in progress, so that an arriving prompt can make it stop
 	closing    atomic.Bool         // the process is shutting down: nothing new starts
+	terms      terminals           // the shell commands that are running now, see terminals.go
 	srv        *http.Server
 }
 
@@ -110,6 +115,7 @@ func loadConfig(path, base string) *Config {
 		EmbedDims: 1024, Listen: "127.0.0.1:8765", DataDir: "data", Workspace: "workspace",
 		MaxSteps: 30, ContextTokens: 24000, BackupKeep: 7, WhisperModel: "small", GraphSearchMin: 20000,
 		RunTokenBudget: 500000, MindwireQuietSec: 120, HistoryKeepDays: 30,
+		CodingContextTokens: 120000, CodingMaxSteps: 80, CodingTokenBudget: 3000000,
 		RecallMinScore: 50, RecallTop: 5, SimFloor: 0.15, HistoryExchanges: 1,
 	}
 	b, err := os.ReadFile(path)
@@ -201,6 +207,7 @@ func (a *App) stopOnSignal() {
 	go func() { <-sig; os.Exit(1) }()
 	a.closing.Store(true)
 	a.hub.cancelAll()
+	a.termStopAll() // what was left running in the background goes too
 	free := make(chan struct{})
 	go func() { a.runMu.Lock(); close(free) }() // held from here on, so nothing new starts
 	select {
