@@ -1,9 +1,6 @@
 package main
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
 	"fmt"
 	"image"
 	"image/draw"
@@ -11,7 +8,6 @@ import (
 	"image/jpeg"
 	_ "image/png"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,10 +37,6 @@ func mwView(w io.Writer, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("which file? Usage: mw view FILE [FILE...]")
 	}
-	url, key := os.Getenv("MW_URL"), os.Getenv("MW_KEY")
-	if url == "" {
-		return fmt.Errorf("this works only in the agent's own shell, while it works on a task")
-	}
 	var paths []string
 	for _, p := range args {
 		abs, err := filepath.Abs(mwPath(p))
@@ -53,23 +45,11 @@ func mwView(w io.Writer, args []string) error {
 		}
 		paths = append(paths, abs)
 	}
-	b, _ := json.Marshal(map[string]any{"paths": paths})
-	req, _ := http.NewRequest("POST", url+"/api/view", bytes.NewReader(b))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
-	resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(req)
+	text, err := mwAsk("/api/view", map[string]any{"paths": paths})
 	if err != nil {
-		return fmt.Errorf("the agent's program did not answer: %v", err)
+		return err
 	}
-	defer resp.Body.Close()
-	var res struct{ Text, Error string }
-	if json.NewDecoder(resp.Body).Decode(&res) != nil || (res.Text == "" && res.Error == "") {
-		return fmt.Errorf("the agent's program answered with http %d", resp.StatusCode)
-	}
-	if res.Error != "" {
-		return fmt.Errorf("%s", res.Error)
-	}
-	fmt.Fprintln(w, res.Text)
+	fmt.Fprintln(w, text)
 	return nil
 }
 
@@ -300,17 +280,3 @@ const viewSkillBody = "`mw view FILE [FILE...]` (built into your shell) shows yo
 	"Large pictures are scaled to 1568 px: for small print, crop the part and view the crop.\n" +
 	"Only the last few viewed files stay in the conversation: note what you need from each before viewing more.\n" +
 	"Also takes PDF, audio and video files when the model reads those."
-
-// viewSkill puts the skill into a database that was made before mw view existed.
-func (a *App) viewSkill() {
-	if a.setting("skill_view", "") == "1" {
-		return
-	}
-	var id int64
-	if a.db.QueryRow(`SELECT id FROM nodes WHERE kind='skill' AND status='active' AND title=? LIMIT 1`, viewSkillTitle).Scan(&id) != nil {
-		if _, _, err := a.mem.Add(context.Background(), "skill", viewSkillTitle, viewSkillBody, `{"source":"starter"}`, 0, "system"); err != nil {
-			return
-		}
-	}
-	a.setSetting("skill_view", "1")
-}

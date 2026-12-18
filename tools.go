@@ -17,21 +17,22 @@ import (
 	"time"
 )
 
-// ToolDef is a tool implemented in Go. The agent has six, and their schemas are sent with every model call,
-// so there are deliberately few: memory (search, add, update), chat history, reminders, and one shell.
-// Everything else the agent can do is a skill: a memory that says how to do it in the shell.
+// ToolDef is a tool implemented in Go. The agent has four, and their schemas are sent with every model call,
+// so there are deliberately few: memory (search, add, update) and one shell.
+// Everything else the agent can do is a skill: a memory that says how to do it in the shell. Some of those
+// are commands built into this program (mw: files, pictures, chat history, reminders), found the same way.
 type ToolDef struct {
 	Name, Desc, Params string
 	Fn                 func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error)
 }
 
-var agentTools = []string{"search_memory", "add_memory", "update_memory", "search_history", "reminder", "bash"}
+var agentTools = []string{"search_memory", "add_memory", "update_memory", "bash"}
 var mindwireTools = []string{"search_memory", "add_memory", "update_memory", "read_run", "read_message", "set_working_state", "rate_memory", "review_kind", "query_graph"}
 
 func (a *App) mwTools() []string { return mindwireTools }
 
 // names a model may use out of habit
-var toolAlias = map[string]string{"keyword_search": "search_history", "shell": "bash", "terminal": "bash"}
+var toolAlias = map[string]string{"shell": "bash", "terminal": "bash"}
 
 func sArg(m map[string]any, k string) string {
 	switch v := m[k].(type) {
@@ -197,32 +198,11 @@ func (a *App) schemas(names []string) []json.RawMessage {
 	var out []json.RawMessage
 	for _, n := range names {
 		t := a.tools[n]
-		params := t.Params
-		if n == "reminder" {
-			params = a.reminderParams(params)
-		}
 		b, _ := json.Marshal(map[string]any{"type": "function", "function": map[string]any{
-			"name": t.Name, "description": t.Desc, "parameters": json.RawMessage(params)}})
+			"name": t.Name, "description": t.Desc, "parameters": json.RawMessage(t.Params)}})
 		out = append(out, b)
 	}
 	return out
-}
-
-// reminderParams adds the "model" parameter to the reminder tool when there is more than one chat model in
-// Settings to choose from. With one model there is nothing to choose, and the schema stays as short as it was.
-func (a *App) reminderParams(params string) string {
-	s := a.setup()
-	refs, names := s.chatNames()
-	if len(refs) < 2 {
-		return params
-	}
-	list := make([]string, len(refs))
-	for i, r := range refs {
-		list[i] = names[r]
-	}
-	b, _ := json.Marshal(map[string]any{"type": "string", "enum": list,
-		"description": "only when the user asks for a particular model for this reminder; leave out and it runs on whichever model the agent has at that time"})
-	return strings.Replace(params, `,"id":{`, `,"model":`+string(b)+`,"id":{`, 1)
 }
 
 // toolCanon is a tool's real name: models sometimes call a tool by another common name (shell for bash).
@@ -241,6 +221,9 @@ func (a *App) Execute(ctx context.Context, r *Run, name, argsJSON string, allowe
 		ok = ok || n == name
 	}
 	t := a.tools[name]
+	if cmd := movedTools[name]; cmd != "" && !ok {
+		return fmt.Sprintf("error: %s is no longer a tool. It is a command in your shell now: run `%s` with bash (run it without arguments to see how it is used).", name, cmd), false, name
+	}
 	if !ok || t == nil {
 		return fmt.Sprintf("error: there is no tool named %q. Your tools: %s. Anything else is done with bash.", name, strings.Join(allowed, ", ")), false, name
 	}
@@ -323,98 +306,6 @@ func (a *App) initTools() {
 	a.reg("update_memory", "Change existing memories and/or connections. For a node give its id, the fields to change, and a reason (the old version is kept in history; nothing is deleted). Set status to 'superseded' when a memory is no longer true. A thread (kind thread) is closed with status 'closed' when it is done, answered or dropped, and reopened with status 'active'. Connections are added, or removed with remove=true.",
 		`{"type":"object","properties":{"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"description":{"type":"string","description":"full new description"},"summary":{"type":"string","description":"new summary: one or two sentences on what the description holds"},"kind":{"type":"string"},"meta":{"type":"object"},"status":{"type":"string","enum":["active","superseded","closed"],"description":"closed: only for a thread"},"reason":{"type":"string","description":"why it changed"}},"required":["id","reason"]}},"connections":{"type":"array","items":{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"},"relation":{"type":"string"},"remove":{"type":"boolean"}},"required":["from","to","relation"]}}}}`,
 		toolUpdateMemory)
-
-	a.reg("search_history", "Search the raw chat history by keywords: user messages, your answers and tool results. Each hit is a short snippet with its message id. Read one message whole with message_id (long ones come in pages: the last line says how to get the next), or the conversation around one with around (the messages just before and after it, in order).",
-		`{"type":"object","properties":{"query":{"type":"string","description":"keywords"},"message_id":{"type":"integer","description":"read this message whole"},"from":{"type":"integer","description":"with message_id: character to start at, for the next page"},"around":{"type":"integer","description":"message id: show the conversation just before and after it"},"limit":{"type":"integer","description":"hits, default 8, max 20; with around: messages on each side, default 4, max 10"}}}`,
-		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
-			if id, ok := toID(args["message_id"]); ok && id > 0 {
-				return a.messagePage(id, iArg(args, "from", 0), "search_history message_id="+fmt.Sprint(id)+" from=%d for the next page")
-			}
-			if id, ok := toID(args["around"]); ok && id > 0 {
-				return a.messagesAround(id, min(max(iArg(args, "limit", 4), 1), 10))
-			}
-			fq := ftsQuery(sArg(args, "query"))
-			if fq == "" {
-				return "", fmt.Errorf("query is required")
-			}
-			rows := a.q(`SELECT m.id, m.role, m.tool_name, m.created_at, snippet(messages_fts, 0, '', '', ' … ', 40) AS snip
-				FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
-				WHERE messages_fts MATCH ? AND m.run_id != ? AND m.channel != 'mindwire' ORDER BY rank LIMIT ?`, fq, r.ID, min(max(iArg(args, "limit", 8), 1), 20))
-			if len(rows) == 0 {
-				return "no matching history", nil
-			}
-			var sb strings.Builder
-			for _, m := range rows {
-				fmt.Fprintf(&sb, "msg %v [%v] %v %v: %v\n", m["id"], m["created_at"], m["role"], m["tool_name"], m["snip"])
-			}
-			return sb.String(), nil
-		})
-
-	a.reg("reminder", "Wake yourself up later: once, every N minutes until a date and time, or every N minutes for a set number of times. When a reminder is due you run again in a fresh context with only its note, and your answer is delivered to the user. Write the note to your future self, who will not see this conversation: what to check in memory and what to do.",
-		`{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"]},"title":{"type":"string"},"note":{"type":"string","description":"self-contained instruction for when you wake up"},"at":{"type":"string","description":"local time 'YYYY-MM-DD HH:MM' of the first wake-up"},"in_minutes":{"type":"integer","description":"alternative to at: minutes from now"},"repeat_minutes":{"type":"integer","description":"0 = once (default); otherwise repeat every this many minutes (60 hourly, 1440 daily, 10080 weekly)"},"until":{"type":"string","description":"repeating only: no wake-ups after this local time 'YYYY-MM-DD HH:MM'"},"times":{"type":"integer","description":"repeating only: stop after this many wake-ups"},"id":{"type":"integer","description":"for cancel"}},"required":["action"]}`,
-		func(ctx context.Context, a *App, r *Run, args map[string]any) (string, error) {
-			switch sArg(args, "action") {
-			case "add", "create", "set":
-				var at, until time.Time
-				if m := iArg(args, "in_minutes", 0); m > 0 {
-					at = time.Now().Add(time.Duration(m) * time.Minute)
-				} else {
-					var err error
-					at, err = parseLocal(first(args, "at", "run_at"))
-					if err != nil {
-						return "", fmt.Errorf("give in_minutes, or at as 'YYYY-MM-DD HH:MM' (local time)")
-					}
-				}
-				if u := sArg(args, "until"); u != "" {
-					var err error
-					if until, err = parseLocal(u); err != nil {
-						return "", fmt.Errorf("until must be 'YYYY-MM-DD HH:MM' (local time)")
-					}
-				}
-				id, err := a.addSchedule(Schedule{Title: sArg(args, "title"), Note: first(args, "note", "prompt"), At: at,
-					RepeatMin: iArg(args, "repeat_minutes", 0), Until: until, Times: iArg(args, "times", 0), By: r.By, Model: sArg(args, "model")})
-				if err != nil {
-					return "", err
-				}
-				on := ""
-				if sArg(args, "model") != "" { // say what became of the wish: its own model, or the agent's (see addSchedule)
-					var ref string
-					a.db.QueryRow(`SELECT model FROM schedules WHERE id=?`, id).Scan(&ref)
-					if on = ", on the model " + a.scheduleModelName(ref); ref == "" {
-						on = ", on the agent's own model (whichever the user has chosen for the agent at that time)"
-					}
-				}
-				return fmt.Sprintf("reminder #%d set, first wake-up %s%s", id, at.Format("Mon 2006-01-02 15:04 MST"), on), nil
-			case "list":
-				rows := a.q(`SELECT id, title, prompt, next_run, repeat_minutes, until, max_runs, fired, enabled, model FROM schedules ORDER BY enabled DESC, next_run LIMIT 50`)
-				if len(rows) == 0 {
-					return "no reminders", nil
-				}
-				var sb strings.Builder
-				for _, s := range rows {
-					st := "active"
-					if s["enabled"].(int64) == 0 {
-						st = "finished/off"
-					}
-					on := ""
-					if m := a.scheduleModelName(fmt.Sprint(s["model"])); m != "" {
-						on = ", model " + m
-					}
-					fmt.Fprintf(&sb, "#%v [%s] %v, next %s, %s%s\n   note: %s\n", s["id"], st, s["title"], localTime(fmt.Sprint(s["next_run"])),
-						repeatText(s["repeat_minutes"].(int64), fmt.Sprint(s["until"]), s["max_runs"].(int64), s["fired"].(int64)), on, clip(fmt.Sprint(s["prompt"]), 200))
-				}
-				return sb.String(), nil
-			case "cancel", "delete", "remove":
-				id, _ := toID(args["id"])
-				res, _ := a.db.Exec(`UPDATE schedules SET enabled=0 WHERE id=?`, id)
-				if n, _ := res.RowsAffected(); n == 0 {
-					return "", fmt.Errorf("no reminder #%d (use action=list to see the ids)", id)
-				}
-				a.hub.publish(Event{"type": "schedule"})
-				return fmt.Sprintf("reminder #%d cancelled", id), nil
-			}
-			return "", fmt.Errorf("action must be add, list or cancel")
-		})
 
 	a.reg("bash", "Run a shell command in the workspace folder. This is your one tool for acting: files, Python (uv run), web requests (curl), git, and anything installed on the machine. Returns combined stdout and stderr. Give each call a short name that says what it is for: the user sees the name while the command runs. A command that does not end by itself (a dev server, a watcher, a long job you want to check on later) is started with background=true: the call returns at once, the output goes to a log file you read with tail or grep, and the command keeps running after your answer until it ends or is stopped. Never leave a command running with & or nohup: it would not be tracked, and the user could not see or stop it. At most 3 commands run at a time, 2 of them in the background, so stop a background command with stop=<id> when it is no longer needed.",
 		`{"type":"object","properties":{"command":{"type":"string"},"name":{"type":"string","description":"what this command is for, in two to four words, e.g. \"website dev\", \"browser run\", \"python test\", \"fetch prices\". Use the same name for the commands of one piece of work."},"timeout_seconds":{"type":"integer","description":"default 120, max 1800. For a background command: no limit unless you give one"},"background":{"type":"boolean","description":"start the command and do not wait for it"},"stop":{"type":"integer","description":"instead of a command: the id of a running command to stop"}},"required":["name"]}`,
@@ -693,6 +584,8 @@ var starterSkills = [][2]string{
 	{"Run Python code", "One-off: `uv run python -c \"print(1+1)\"`, with packages: `uv run --with requests --with pandas python script.py`. For a script you keep, declare dependencies inline (PEP 723) at the top:\n# /// script\n# dependencies = [\"requests\"]\n# ///\nand run `uv run script.py`; uv builds the environment by itself. Plain `python` may lack packages, so prefer uv."},
 	{mwSkillTitle, mwSkillBody},
 	{viewSkillTitle, viewSkillBody},
+	{historySkillTitle, historySkillBody},
+	{remindSkillTitle, remindSkillBody},
 	{"Fetch a web page or call an API", "`curl -sL --max-time 30 URL` for pages; add `-H 'Accept: application/json'` for APIs and pipe JSON into `python -c` or `jq` to pick fields. Save big pages to a file in .tmp/ and grep them instead of printing everything. Pages that need JavaScript return an empty shell with curl: use Playwright through `uv run --with playwright` for those."},
 	{"Keep reusable scripts as tools", "When a task will come back, save the script under tools/ in the workspace (e.g. tools/fx_rate.py, arguments on the command line, result on stdout), test it, then store a skill memory naming the script, what it does and the exact command. Check tools/ and your skills before writing a new script."},
 	{"Transcribe an audio or video file", "Voice messages from the user arrive already transcribed. For any other file: `echo '{\"path\":\"FULL_PATH_TO_FILE\"}' | uv run \"$MW_DATA/transcribe.py\"` and read the JSON between <<<T>>> and <<<E>>> in the output. The first run downloads the speech model."},
@@ -700,7 +593,10 @@ var starterSkills = [][2]string{
 
 // seedSkills gives a new database its starter skills, once.
 func (a *App) seedSkills() {
-	defer a.viewSkill() // and one from before mw view
+	// databases from before these commands existed get their skills
+	defer a.laterSkill("skill_remind", remindSkillTitle, remindSkillBody)
+	defer a.laterSkill("skill_history", historySkillTitle, historySkillBody)
+	defer a.laterSkill("skill_view", viewSkillTitle, viewSkillBody)
 	defer a.fileSkill() // a database from before the mw command gets its skill
 	if a.setting("skills_v1", "") == "1" {
 		return
@@ -859,7 +755,7 @@ func (a *App) messagesAround(id int64, n int) (string, error) {
 		text := fmt.Sprint(m["content"])
 		fmt.Fprintf(&sb, "%smsg %v [%v] %s: %s", mark, m["id"], m["created_at"], who, oneLine(text, aroundCut))
 		if l := len([]rune(text)); l > aroundCut {
-			fmt.Fprintf(&sb, " [%d characters: search_history message_id=%v]", l, m["id"])
+			fmt.Fprintf(&sb, " [%d characters: mw history --id %v]", l, m["id"])
 		}
 		sb.WriteString("\n")
 	}

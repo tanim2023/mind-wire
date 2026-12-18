@@ -544,6 +544,23 @@ func (a *App) serveWeb(ln net.Listener) {
 		}
 		writeJSON(w, map[string]any{"saved": p, "note": "The file is in the outbox and will be delivered with your answer."})
 	})
+	// commands of the agent's shell that need the running program: mw history, mw remind (shelltools.go)
+	mux.HandleFunc("POST /api/mw", func(w http.ResponseWriter, r *http.Request) {
+		m := readJSON(r)
+		var args []string
+		if list, ok := m["args"].([]any); ok {
+			for _, v := range list {
+				args = append(args, fmt.Sprint(v))
+			}
+		}
+		text, err := a.mwCommand(sArg(m, "cmd"), args, sArg(m, "stdin"))
+		if err != nil {
+			w.WriteHeader(400)
+			writeJSON(w, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"text": text})
+	})
 	// a file the agent wants to look at itself, asked for from its shell with `mw view` (view.go)
 	mux.HandleFunc("POST /api/view", func(w http.ResponseWriter, r *http.Request) {
 		var paths []string

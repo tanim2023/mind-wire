@@ -9,7 +9,6 @@ import (
 	"image/color"
 	"image/png"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -120,19 +119,7 @@ func TestAgentLooksAtAFileItMade(t *testing.T) {
 	if _, err := a.shell(); err != nil {
 		t.Skip("no POSIX shell on this machine")
 	}
-	c := *a.conf()
-	c.Listen = fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	a.base = &c
-	a.cfgp.Store(&c)
-	ln, err := net.Listen("tcp", c.Listen)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.serveWeb(ln)
-	t.Cleanup(func() { a.srvMu.Lock(); a.srv.Close(); a.srvMu.Unlock() })
-	saved := cmdEnvNow.Load()
-	t.Cleanup(func() { cmdEnvNow.Store(saved) })
-	a.setCmdEnv()
+	serveForShell(t, a)
 
 	os.MkdirAll(filepath.Join(a.conf().Workspace, "pages"), 0o755)
 	writePNG(t, a, "pages/page-1.png", 2480, 3508) // A4 at 300 dpi
@@ -174,7 +161,7 @@ func TestRefusedPictureDoesNotEndTheTask(t *testing.T) {
 			if _, err := a.viewFiles([]string{p}); err != nil {
 				t.Errorf("viewFiles: %v", err)
 			}
-			streamCalls(w, "search_history", `{"query":"invoice"}`)
+			streamCalls(w, "search_memory", `{"query":"invoice"}`)
 		},
 		func(w http.ResponseWriter, body string) {
 			if !strings.Contains(body, "image_url") {

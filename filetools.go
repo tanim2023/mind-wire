@@ -22,7 +22,7 @@ import (
 // task calls for it. `mindwire tool ...` is the command itself; a small script named mw in the data folder,
 // put on the PATH of the agent's shell, calls it.
 
-const mwHelp = `mw: work on text files (safer than sed, cat and heredocs), and look at pictures.
+const mwHelp = `mw: work on text files (safer than sed, cat and heredocs), look at pictures, search past chats, set reminders.
 
 mw read FILE [FROM [TO]]
     Show a file with line numbers (300 lines at a time). FROM and TO are line numbers.
@@ -57,8 +57,18 @@ mw view FILE [FILE...]
     your next turn, as if the user had attached it. For a chart you drew, a screenshot, a scanned
     page rendered to an image. Also PDF, audio and video files when your model reads those.
 
+mw history KEYWORDS
+    Search the raw past chats (messages, answers, tool results). "mw history" alone shows how to
+    read one message whole or the conversation around it.
+
+mw remind add --in MINUTES "NOTE"        mw remind list        mw remind cancel ID
+    Wake yourself up later with a note. "mw remind" alone shows every option (a time of day,
+    repeating, an end, a model).
+
 Folders named .git, node_modules, .venv, venv and __pycache__ are skipped by search and files,
 and so are binary files and files over 2 MB.
+
+mw COMMAND --help shows one command.
 `
 
 const (
@@ -78,32 +88,64 @@ var mwSkipDirs = map[string]bool{".git": true, "node_modules": true, ".venv": tr
 func mwMain(args []string, in io.Reader, out io.Writer) int {
 	w := bufio.NewWriter(out)
 	defer w.Flush()
-	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+	isHelp := func(s string) bool { return s == "help" || s == "-h" || s == "--help" }
+	if len(args) > 1 && isHelp(args[0]) { // mw help edit
+		args = []string{args[1], "--help"}
+	}
+	if len(args) == 0 || isHelp(args[0]) {
 		fmt.Fprint(w, mwHelp)
 		return 0
 	}
+	cmd, rest := args[0], args[1:]
+	if c, ok := mwAlias[cmd]; ok {
+		cmd = c
+	}
 	var err error
-	switch args[0] {
-	case "read", "cat":
-		err = mwRead(w, args[1:])
-	case "search", "grep", "find":
-		err = mwSearch(w, args[1:])
-	case "files", "ls", "list":
-		err = mwFiles(w, args[1:])
-	case "edit":
-		err = mwEdit(w, args[1:], in)
-	case "write":
-		err = mwWrite(w, args[1:], in)
-	case "view", "show", "look", "see":
-		err = mwView(w, args[1:])
+	switch {
+	case len(rest) > 0 && isHelp(rest[0]) && (cmd == "history" || cmd == "remind"): // their usage is kept by the running program
+		err = mwRemote(w, cmd, []string{}, in)
+	case len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help"): // mw edit --help
+		fmt.Fprint(w, mwHelpFor(cmd))
+	case cmd == "read":
+		err = mwRead(w, rest)
+	case cmd == "search":
+		err = mwSearch(w, rest)
+	case cmd == "files":
+		err = mwFiles(w, rest)
+	case cmd == "edit":
+		err = mwEdit(w, rest, in)
+	case cmd == "write":
+		err = mwWrite(w, rest, in)
+	case cmd == "view":
+		err = mwView(w, rest)
+	case cmd == "history" || cmd == "remind":
+		err = mwRemote(w, cmd, rest, in)
 	default:
-		err = fmt.Errorf("unknown command %q. The commands are read, search, files, edit, write and view; `mw help` shows how each is used", args[0])
+		err = fmt.Errorf("unknown command %q. The commands are read, search, files, edit, write, view, history and remind; `mw help` shows how each is used", cmd)
 	}
 	if err != nil {
-		fmt.Fprintln(w, "mw "+args[0]+": "+err.Error())
+		fmt.Fprintln(w, "mw "+cmd+": "+err.Error())
 		return 1
 	}
 	return 0
+}
+
+// other names a model may use for a command out of habit
+var mwAlias = map[string]string{"cat": "read", "grep": "search", "find": "search", "ls": "files", "list": "files", "show": "view", "look": "view",
+	"see": "view", "hist": "history", "reminder": "remind", "reminders": "remind"}
+
+// mwHelpFor is the part of the help that is about one command (all of it for a command it does not know).
+func mwHelpFor(cmd string) string {
+	var out []string
+	for _, part := range strings.Split(mwHelp, "\n\n") {
+		if strings.HasPrefix(part, "mw "+cmd+" ") {
+			out = append(out, strings.TrimRight(part, "\n"))
+		}
+	}
+	if len(out) == 0 {
+		return mwHelp
+	}
+	return strings.Join(out, "\n\n") + "\n"
 }
 
 // mwPath turns a path as the agent's shell writes it into one the system opens: Git Bash writes C:\Users as

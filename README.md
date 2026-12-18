@@ -27,7 +27,7 @@ Five ideas make that work:
 1. **Fresh context per message.** The starting context is rebuilt each time from memory, so its size is bounded and predictable no matter how long the agent has been running.
 2. **Graph memory.** Facts, people, preferences, incidents and procedures are stored as nodes with named connections. Nodes are created, read and updated, never deleted: every change keeps the previous version.
 3. **Mind-wire, the self-improvement process.** After the agent has written to memory and finished, a separate model loop wakes up and re-thinks what was just learned and done, the way a person goes over their notes later. It merges duplicates, resolves contradictions, adds missing connections, retires what turned out to be trivial, and turns what the agent did in the shell into reusable skills. The agent is told that this is how it learns.
-4. **Six tools, and skills in memory.** The model gets memory search, add and update, a keyword search over past chats, reminders, and one shell. Everything else it can do is a skill: a memory describing how to do a task in the shell, recalled when relevant and improved by mind-wire.
+4. **Four tools, and skills in memory.** The model gets memory search, add and update, and one shell. Everything else it can do is done in the shell: with commands built into the program (`mw`: files, pictures, the raw chat history, reminders) or with a skill: a memory describing how to do a task in the shell, recalled when relevant and improved by mind-wire.
 5. **The raw log is kept.** Every message, tool call and tool result is stored in SQLite, so the agent can search its own history and every memory can point back to the message it came from.
 
 ---
@@ -60,7 +60,7 @@ The agent answers; mind-wire is how it improves. Mind-wire is not a second assis
 |---|---|---|
 | Triggered by | a user message, a reminder | the end of an agent run, after `mindwire_quiet_seconds` of quiet, when there is a new or changed memory. Without one: 5 unread user messages, a run where a tool failed and then worked, or once a day for leftovers |
 | Sees | fresh context (below) | the new or changed memories with their nearest existing ones, the unread chat, and one line per run that used tools. It opens a run itself (`read_run`: what was said and every tool call) when the run looks worth learning from. Long messages and long tool output are shown by their start and end; `read_message` gives any of them whole, so nothing is out of its reach |
-| Tools | `search_memory`, `add_memory`, `update_memory`, `search_history`, `reminder`, `bash` | `search_memory`, `add_memory`, `update_memory`, `read_run`, `read_message`, `set_working_state`, `rate_memory`, `review_kind`, `query_graph` (read-only SQL over the memory graph). The agent reaches the same queries from its shell through a starter skill |
+| Tools | `search_memory`, `add_memory`, `update_memory`, `bash` (the shell has the built-in `mw` commands, among them `mw history` and `mw remind`) | `search_memory`, `add_memory`, `update_memory`, `read_run`, `read_message`, `set_working_state`, `rate_memory`, `review_kind`, `query_graph` (read-only SQL over the memory graph). The agent reaches the same queries from its shell through a starter skill |
 | Talks to the user | yes | never |
 | Turn limit | `max_steps` (default 30), with a warning 3 turns before the end, and `run_token_budget` (warning at 70%) | 8 per batch, up to 5 batches per wake-up |
 
@@ -200,20 +200,18 @@ When a node is added, an existing node with the same kind and name, or a cosine 
 
 ### Tools
 
-The agent has six tools, and their definitions are sent with every model call:
+The agent has four tools, and their definitions are sent with every model call (roughly 1,650 tokens together). The chat history and reminders were tools as well; they are `mw` commands now, because most conversations need neither:
 
 | Tool | What it does |
 |---|---|
 | `search_memory` | search by meaning and keywords (`query`, `min_score` default 50, `top` default 5, optional `kind`), or walk the graph from `node_ids` (`relation` follows one kind of connection), or read `node_ids` whole with `full=true` (in pages, `from`); `list` gives every memory as one line (a page at a time), `audit` reports unconnected memories, connections to superseded ones and duplicates |
 | `add_memory` | a list of nodes (name, description, optional summary, kind, optional meta) and/or connections (from, to, relation) |
 | `update_memory` | change nodes (with a reason; the old version is kept) and add or remove connections |
-| `search_history` | keyword search over the raw chat log (snippets with message ids); read one message whole with `message_id` (in pages, `from`), or the conversation around one with `around` (the messages just before and after it, each shortened) |
-| `reminder` | wake up later with a note: once, every N minutes until a date, or every N minutes a set number of times. With more than one chat model in Settings it can also name the model the reminder runs on |
 | `bash` | one shell in the workspace, for everything else. The agent can give a call a short `name` for its purpose ("website dev", "browser run"); the web chat and Telegram show that name instead of "bash" |
 
 **Skills replace all other tools.** A skill is a memory of kind `skill`: a proven way to do a task in the shell, with the exact commands and the pitfalls. The most relevant skills are placed in each fresh context, the agent can search for more, and mind-wire writes and improves them from what the agent actually did. A few starter skills are added on first start (send a file, run Python with `uv`, read and edit files with `mw`, fetch a web page, keep reusable scripts, transcribe audio). Reusable scripts live in `workspace/tools/` and are described by a skill.
 
-**Built-in file commands (`mw`).** Reading, searching and editing files is built into the program, but not as tool definitions: it is a command named `mw` in the agent's shell, and the agent learns about it from a skill in memory, like every other skill. So it costs no tokens in a conversation that has nothing to do with files, and it is there when a task calls for it. In coding mode the system prompt names it, so it does not depend on recall there.
+**Built-in commands (`mw`).** Working on files, looking at pictures, searching the raw chat history and setting reminders are built into the program, but not as tool definitions: they are one command named `mw` in the agent's shell. One sentence of the system prompt names every `mw` command, so the agent never takes one of them for something it cannot do; how each is used comes from a skill in memory, recalled when the task calls for it, and from `mw help` and `mw COMMAND --help`. In coding mode the system prompt describes the file commands in more detail.
 
 | Command | What it does |
 |---|---|
@@ -222,9 +220,11 @@ The agent has six tools, and their definitions are sent with every model call:
 | `mw files [GLOB] [PATH]` | lists files, e.g. `mw files 'web/**/*.js'` |
 | `mw edit FILE` | changes part of a file. The change comes on standard input as one or more blocks: `<<<<<<< SEARCH`, the exact lines now in the file, `=======`, the new lines, `>>>>>>> REPLACE`. A SEARCH text must fit exactly one place (`--all` for every place); if it does not, the answer says why: found several times and at which lines, or from which line it stops fitting and what the file has there. Nothing is written unless every block fits |
 | `mw write FILE` | creates a file from standard input; an existing file is only overwritten with `--replace`, and never with empty input |
+| `mw history KEYWORDS` | keyword search over the raw chat log (snippets with message ids); `--id ID` reads one message whole (in pages, `--from`), `--around ID` shows the conversation just before and after one |
+| `mw remind add`, `list`, `cancel ID` | wake up later with a note: `--in 30` or `--at "YYYY-MM-DD HH:MM"`, repeating with `--every`, ending with `--until` or `--times`. With more than one chat model in Settings, `--model` names the model the reminder runs on |
 | `mw view FILE...` | shows the agent a picture it made or found (a chart, a screenshot, a scanned page rendered to PNG), up to 4 at a time. Also PDF, audio and video files when the model reads those |
 
-A file is written through a temporary file beside it, so a failure never leaves half a file. Windows line ends are kept. Search and files skip `.git`, `node_modules`, `.venv`, `venv`, `__pycache__`, binary files and files over 2 MB. The command is the program itself (`mindwire tool read ...`); at every start a small script `data/bin/mw` is written and that folder is put first on the PATH of the agent's shell. You can use it yourself the same way. The code is in `filetools.go`.
+A file is written through a temporary file beside it, so a failure never leaves half a file. Windows line ends are kept. Search and files skip `.git`, `node_modules`, `.venv`, `venv`, `__pycache__`, binary files and files over 2 MB. The command is the program itself (`mindwire tool read ...`); at every start a small script `data/bin/mw` is written and that folder is put first on the PATH of the agent's shell. You can use the file commands yourself the same way; `mw view`, `mw history` and `mw remind` ask the running program and work only in the agent's own shell. The code is in `filetools.go`, `shelltools.go` and `view.go`.
 
 **Looking at files (`mw view`).** A command's output reaches the model as text, so a picture the agent renders itself would stay on disk unseen. `mw view page-1.png` asks the program to show it: the file is attached to a message that the model reads with its next turn, exactly as when the user attaches a file while the agent works. Pictures larger than 1568 pixels on a side are scaled down first (the agent is told, and can crop and view a part for small print). Every turn sends the conversation again, so shown files are costly: once more than 8 are in it the oldest are taken out until 4 are left, and they go first when the context fills up. If the model is not marked as reading images the command says so, and if its server refuses the picture the task goes on without it; in both cases the agent falls back to OCR.
 
@@ -276,7 +276,7 @@ Nothing in the model's context. Continuity comes from:
 - **open threads**, memories of what is still pending, of which only the ones that match the request are shown;
 - **skills**, memories of how to do things, recalled the same way;
 - **the last exchange**, with a note of what the agent did, for conversational flow (left out after **New conversation** in the web page or `/new` on Telegram);
-- **the raw log**, reachable with `search_history`.
+- **the raw log**, reachable with `mw history`.
 
 If the agent needs something that was not retrieved automatically, it is instructed to search before answering.
 
@@ -565,8 +565,9 @@ About 11,200 lines of Go in one package, with one dependency: `modernc.org/sqlit
 | `vectors.go` | vector search: the bits of every vector in RAM, the scan over them, the exact comparison of the closest |
 | `query.go` | read-only SQL over the memory graph for mind-wire and the agent, and the check on what a model may ask |
 | `build.sh` | builds into the app folder `mindwire/` and packs `dist/mindwire-<system>.zip` |
-| `tools.go` | the agent's six tools and mind-wire's own, starter skills, the outbox, re-embedding |
+| `tools.go` | the agent's four tools and mind-wire's own, starter skills, the outbox, re-embedding |
 | `filetools.go` | the built-in `mw` command: read, search, list, edit and write files; the script that puts it in the agent's shell; its skill |
+| `shelltools.go` | `mw history` and `mw remind`: the commands that ask the running program, their options and their skills |
 | `view.go` | `mw view`: showing the agent a picture or other file it asks to see, scaling it down, dropping old ones; its skill |
 | `kinds.go` | the kinds of memory: the approved list, kinds the agent proposed, mind-wire's decision on them |
 | `memlist.go` | memory listed a page at a time, and the audit of what in the graph looks out of order |

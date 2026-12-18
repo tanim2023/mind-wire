@@ -693,12 +693,14 @@ func TestHistoryPagesAndAround(t *testing.T) {
 	add("web", "user", "thanks")
 
 	r := a.startRun("web", "history", "agent")
-	hist := a.tools["search_history"].Fn
+	hist := func(_ context.Context, a *App, r *Run, args map[string]any) (string, error) {
+		return a.historyTool(r, args)
+	}
 	out, err := hist(ctx, a, r, map[string]any{"around": float64(hit), "limit": float64(2)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	order := []string{"wifi password", "router sticker", "→ msg " + fmt.Sprint(hit), "search_history message_id=" + fmt.Sprint(long), "thanks"}
+	order := []string{"wifi password", "router sticker", "→ msg " + fmt.Sprint(hit), "mw history --id " + fmt.Sprint(long), "thanks"}
 	at := 0
 	for _, want := range order {
 		i := strings.Index(out[at:], want)
@@ -712,7 +714,7 @@ func TestHistoryPagesAndAround(t *testing.T) {
 	}
 
 	page, _ := hist(ctx, a, r, map[string]any{"message_id": float64(long)})
-	next := fmt.Sprintf("search_history message_id=%d from=%d", long, mwPageMax)
+	next := fmt.Sprintf("mw history --id %d --from %d", long, mwPageMax)
 	if strings.Contains(page, "TAIL") || !strings.Contains(page, next) {
 		t.Errorf("a long message should come in pages, ending with %q", next)
 	}

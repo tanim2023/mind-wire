@@ -32,16 +32,14 @@ func TestReminderRunsOnItsOwnModel(t *testing.T) {
 		}
 		return asked[len(asked)-1]
 	}
-	schema := func() string { return string(a.schemas([]string{"reminder"})[0]) }
-
-	if strings.Contains(schema(), `"model"`) {
-		t.Fatal("with one chat model there is nothing to choose, yet the tool offers a model")
+	if strings.Contains(a.remindHelp(), "--model") {
+		t.Fatal("with one chat model there is nothing to choose, yet the command offers a model")
 	}
 	s := a.setup()
 	s.Providers[0].Models = append(s.Providers[0].Models, ModelDef{ID: "small", Type: "chat", Efforts: []string{"low"}})
 	a.saveSetup(s)
-	if sc := schema(); !strings.Contains(sc, `"enum":["chat","small"]`) || !json.Valid([]byte(sc)) {
-		t.Fatalf("the tool does not offer the two models: %s", sc)
+	if h := a.remindHelp(); !strings.Contains(h, "--model NAME") || !strings.Contains(h, "chat, small") {
+		t.Fatalf("the command does not offer the two models: %s", h)
 	}
 
 	stored := func(id int64) (model, effort string) {
@@ -71,16 +69,14 @@ func TestReminderRunsOnItsOwnModel(t *testing.T) {
 		t.Fatalf("stored %q with thinking %q", m, e)
 	}
 
-	// through the tool, as the agent sets it
-	r := a.startRun("web", "remind me", "agent")
-	res, ok, _ := a.Execute(r.ctx, r, "reminder", `{"action":"add","note":"say hello","in_minutes":30,"model":"small"}`, agentTools)
-	if !ok || !strings.Contains(res, "on the model small") {
-		t.Fatalf("add with a model: %s", res)
+	// through the command, as the agent sets it
+	res, err := a.mwCommand("remind", []string{"add", "--in", "30", "--model", "small", "say hello"}, "")
+	if err != nil || !strings.Contains(res, "on the model small") {
+		t.Fatalf("add with a model: %s, %v", res, err)
 	}
-	if res, _, _ = a.Execute(r.ctx, r, "reminder", `{"action":"list"}`, agentTools); !strings.Contains(res, "model small") {
+	if res, _ = a.mwCommand("remind", []string{"list"}, ""); !strings.Contains(res, "model small") {
 		t.Fatalf("the list does not name the model: %s", res)
 	}
-	a.finishRun(r, "ok", nil)
 
 	a.runSchedule(id, "Check", "say hello", false)
 	if last() != "small" {
