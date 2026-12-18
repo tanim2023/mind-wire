@@ -22,7 +22,7 @@ import (
 // task calls for it. `mindwire tool ...` is the command itself; a small script named mw in the data folder,
 // put on the PATH of the agent's shell, calls it.
 
-const mwHelp = `mw: work on text files. Safer than sed, cat and heredocs.
+const mwHelp = `mw: work on text files (safer than sed, cat and heredocs), and look at pictures.
 
 mw read FILE [FROM [TO]]
     Show a file with line numbers (300 lines at a time). FROM and TO are line numbers.
@@ -51,6 +51,11 @@ mw write [--replace] FILE <<'MW'
 the whole content
 MW
     Create a file (folders are made as needed). --replace overwrites one that exists.
+
+mw view FILE [FILE...]
+    Look at a picture yourself (PNG, JPEG, GIF, WebP), up to 4 at a time: it is shown to you with
+    your next turn, as if the user had attached it. For a chart you drew, a screenshot, a scanned
+    page rendered to an image. Also PDF, audio and video files when your model reads those.
 
 Folders named .git, node_modules, .venv, venv and __pycache__ are skipped by search and files,
 and so are binary files and files over 2 MB.
@@ -89,8 +94,10 @@ func mwMain(args []string, in io.Reader, out io.Writer) int {
 		err = mwEdit(w, args[1:], in)
 	case "write":
 		err = mwWrite(w, args[1:], in)
+	case "view", "show", "look", "see":
+		err = mwView(w, args[1:])
 	default:
-		err = fmt.Errorf("unknown command %q. The commands are read, search, files, edit and write; `mw help` shows how each is used", args[0])
+		err = fmt.Errorf("unknown command %q. The commands are read, search, files, edit, write and view; `mw help` shows how each is used", args[0])
 	}
 	if err != nil {
 		fmt.Fprintln(w, "mw "+args[0]+": "+err.Error())

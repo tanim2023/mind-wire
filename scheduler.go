@@ -28,12 +28,14 @@ func parseLocal(s string) (time.Time, error) {
 }
 
 // Schedule is a reminder: once (RepeatMin 0), or every RepeatMin minutes, optionally only until a time (Until)
-// and/or only a number of times (Times).
+// and/or only a number of times (Times). Model is the chat model it runs on, as the agent or the page names it,
+// with a thinking level (Effort); empty is the agent's own model at the time the reminder is due.
 type Schedule struct {
 	Title, Note, By string
 	At, Until       time.Time
 	RepeatMin       int
 	Times           int
+	Model, Effort   string
 }
 
 func (a *App) addSchedule(s Schedule) (int64, error) {
@@ -56,8 +58,17 @@ func (a *App) addSchedule(s Schedule) (int64, error) {
 		}
 		until = s.Until.UTC().Format(tsLayout)
 	}
-	res, err := a.db.Exec(`INSERT INTO schedules(title,prompt,next_run,repeat_minutes,until,max_runs,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)`,
-		s.Title, s.Note, s.At.UTC().Format(tsLayout), s.RepeatMin, until, s.Times, s.By, now())
+	model, effort, err := a.pinModel(s.Model, s.Effort)
+	if err != nil {
+		return 0, err
+	}
+	// a model fills in optional arguments out of habit, often with its own name. That is not a wish to keep this
+	// reminder on that model when the user later gives the agent another one. The user pins it in the Tasks tab.
+	if s.By != "user" && model == a.setup().Agent.Model {
+		model, effort = "", ""
+	}
+	res, err := a.db.Exec(`INSERT INTO schedules(title,prompt,next_run,repeat_minutes,until,max_runs,created_by,created_at,model,effort) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		s.Title, s.Note, s.At.UTC().Format(tsLayout), s.RepeatMin, until, s.Times, s.By, now(), model, effort)
 	if err != nil {
 		return 0, err
 	}
@@ -126,18 +137,54 @@ func repeatText(rep int64, until string, maxRuns, fired int64) string {
 	return s
 }
 
+// scheduleUse is the model a reminder runs on: the one chosen for it, or the agent's. A chosen model that is no
+// longer in Settings does not stop the reminder: it runs on the agent's model, and the note (for the user) says so.
+func (a *App) scheduleUse(id int64) (Use, string) {
+	var model, effort string
+	a.db.QueryRow(`SELECT model, effort FROM schedules WHERE id=?`, id).Scan(&model, &effort)
+	if model == "" {
+		return a.use("agent"), ""
+	}
+	s := a.setup()
+	if u := s.resolve(Choice{Model: model, Effort: effort}, "chat"); u.OK {
+		return u, ""
+	}
+	u := a.use("agent")
+	_, name, _ := strings.Cut(model, "/")
+	log.Printf("scheduled task #%d: its model %s is no longer in Settings, running on %s", id, name, u.Model)
+	return u, fmt.Sprintf("[The model chosen for this reminder (%s) is no longer in Settings, so it ran on %s. Choose another in the Tasks tab.]", name, u.Model)
+}
+
+// scheduleModelName is a reminder's own model as shown in a list of reminders ("" when it has none).
+func (a *App) scheduleModelName(ref string) string {
+	if ref == "" {
+		return ""
+	}
+	s := a.setup()
+	if _, names := s.chatNames(); names[ref] != "" {
+		return names[ref]
+	}
+	_, name, _ := strings.Cut(ref, "/")
+	return name + " (no longer in Settings: the agent's model is used)"
+}
+
 // runSchedule carries out one task. due is true when the scheduler fired it (false for "Run now" in the web UI).
 // A due task that fails (model server down, network) is tried once more after five minutes.
 func (a *App) runSchedule(id int64, title, prompt string, due bool) {
 	text := fmt.Sprintf("[Reminder #%d \"%s\" is due now. It was set earlier, with this note about what to check and do. Carry it out and write the message the user should receive.]\n%s", id, title, prompt)
-	ans, runID, err := a.Handle("schedule", text)
+	u, note := a.scheduleUse(id)
+	ans, runID, err := a.HandleOn(u, "schedule", text)
 	if a.closing.Load() {
 		return // shut down in the middle: the reminder stays marked as running and is carried out at the next start
 	}
 	if err != nil && due && !errors.Is(err, context.Canceled) {
 		log.Printf("scheduled task #%d failed (%v): trying once more in 5 minutes", id, err)
 		time.Sleep(5 * time.Minute)
-		ans, runID, _ = a.Handle("schedule", text)
+		u, note = a.scheduleUse(id) // the models may have changed meanwhile
+		ans, runID, _ = a.HandleOn(u, "schedule", text)
+	}
+	if note != "" {
+		ans += "\n\n" + note
 	}
 	a.db.Exec(`UPDATE schedules SET last_run=?, last_run_id=?, runs=runs+1 WHERE id=?`, now(), runID, id)
 	if due {

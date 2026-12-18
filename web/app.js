@@ -192,7 +192,7 @@ function app() {
     ],
     secs: [['s-health', 'Health', ''], ['s-apis', 'APIs', 'Models'], ['s-models', 'Models for each job', 'Models'], ['s-behaviour', 'Behaviour', 'Agent'], ['s-prompts', 'System prompts', 'Agent'], ['s-system', 'Limits and folders', 'Agent'], ['s-telegram', 'Telegram', 'Access'], ['s-signin', 'Sign-in', 'Access'], ['s-network', 'Network access', 'Access'], ['s-backups', 'Backups', 'Data']], conf: null, confEdit: {}, confMsg: '', net: {access: 'local', port: 8765}, netBusy: false, netMsg: '', runPg: {page: 1, size: 50, total: 0, more: false, busy: false},
     pending: [], uploading: false, recording: false, dragging: false,
-    settings: null, saved: '', saving: false, setup: null, savedSetup: '', savedEmbed: '', schedules: [], sched: {title: '', prompt: '', run_at: '', repeat_minutes: 0, times: '', until: ''}, backups: null, backingUp: false,
+    settings: null, saved: '', saving: false, setup: null, savedSetup: '', savedEmbed: '', schedules: [], sched: {title: '', prompt: '', run_at: '', repeat_minutes: 0, times: '', until: '', model: '', effort: ''}, backups: null, backingUp: false,
     theme: localStorage.getItem('theme') || '',
     fresh: false, showSide: localStorage.getItem('side') !== '0' && innerWidth > 1100, side: {run: 0, nodes: [], edges: []},
     raw: null, rawId: 0, rawRuns: [], rawMode: 'text',
@@ -1231,9 +1231,15 @@ function app() {
     async loadSchedules() { this.schedules = await this.api('/api/schedules'); },
     async addSchedule() {
       await this.api('/api/schedule', {...this.sched, repeat_minutes: +this.sched.repeat_minutes, times: +this.sched.times || 0});
-      this.sched = {title: '', prompt: '', run_at: '', repeat_minutes: 0, times: '', until: ''};
+      this.sched = {title: '', prompt: '', run_at: '', repeat_minutes: 0, times: '', until: '', model: '', effort: ''};
       this.loadSchedules();
     },
+    // the model a reminder runs on: '' is the agent's own, whichever that is when the reminder is due
+    async schedModel(s, model, effort) {
+      if (!model || !this.effortsOf(model).includes(effort)) effort = '';
+      try { await this.api('/api/schedule/' + s.id, {action: 'model', model, effort}); } finally { this.loadSchedules(); }
+    },
+    schedModelGone(s) { return !!s.model && !!this.setup && !this.modelsOf('chat').some(m => m.ref === s.model); },
     async schedAct(id, action) {
       if (action === 'delete' && !confirm('Delete this scheduled task?')) return;
       await this.api('/api/schedule/' + id, {action});

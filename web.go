@@ -253,16 +253,24 @@ func (a *App) serveWeb(ln net.Listener) {
 		}
 		until, _ := parseLocal(sArg(m, "until"))
 		if _, err := a.addSchedule(Schedule{Title: sArg(m, "title"), Note: sArg(m, "prompt"), At: at, RepeatMin: iArg(m, "repeat_minutes", 0),
-			Until: until, Times: iArg(m, "times", 0), By: "user"}); err != nil {
+			Until: until, Times: iArg(m, "times", 0), By: "user", Model: sArg(m, "model"), Effort: sArg(m, "effort")}); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("POST /api/schedule/{id}", func(w http.ResponseWriter, r *http.Request) {
-		switch sArg(readJSON(r), "action") {
+		m := readJSON(r)
+		switch sArg(m, "action") {
 		case "toggle":
 			a.db.Exec(`UPDATE schedules SET enabled=1-enabled WHERE id=?`, pathID(r))
+		case "model": // the model this reminder runs on; empty = the agent's own
+			model, effort, err := a.pinModel(sArg(m, "model"), sArg(m, "effort"))
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			a.db.Exec(`UPDATE schedules SET model=?, effort=? WHERE id=?`, model, effort, pathID(r))
 		case "delete":
 			a.db.Exec(`DELETE FROM schedules WHERE id=?`, pathID(r))
 		case "run":
@@ -535,6 +543,24 @@ func (a *App) serveWeb(ln net.Listener) {
 			return
 		}
 		writeJSON(w, map[string]any{"saved": p, "note": "The file is in the outbox and will be delivered with your answer."})
+	})
+	// a file the agent wants to look at itself, asked for from its shell with `mw view` (view.go)
+	mux.HandleFunc("POST /api/view", func(w http.ResponseWriter, r *http.Request) {
+		var paths []string
+		if list, ok := readJSON(r)["paths"].([]any); ok {
+			for _, p := range list {
+				if s, ok := p.(string); ok && s != "" {
+					paths = append(paths, s)
+				}
+			}
+		}
+		text, err := a.viewFiles(paths)
+		if err != nil {
+			w.WriteHeader(400)
+			writeJSON(w, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"text": text})
 	})
 	mux.HandleFunc("POST /api/telegram", func(w http.ResponseWriter, r *http.Request) {
 		m := readJSON(r)

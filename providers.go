@@ -163,6 +163,11 @@ func (a *App) use(role string) Use {
 	case "tts":
 		ch, typ = Choice{Model: s.TTS}, "tts"
 	}
+	return s.resolve(ch, typ)
+}
+
+// resolve turns a choice into where to send the request. OK is false when the model is not in the setup.
+func (s *Setup) resolve(ch Choice, typ string) Use {
 	p, m, ok := s.find(ch.Model, typ)
 	if !ok {
 		return Use{}
@@ -175,6 +180,74 @@ func (a *App) use(role string) Use {
 		u.Conn.EmbedModel, u.Conn.EmbedDims, u.Conn.QueryPrefix = m.ID, m.Dims, m.Prefix
 	}
 	return u
+}
+
+// chatNames lists the chat models as "providerID/modelID", in the order of the Settings page, and gives each the
+// name the agent knows it by: the model's own id, with the provider's name in front only where two providers
+// have a model of the same id.
+func (s *Setup) chatNames() ([]string, map[string]string) {
+	var refs []string
+	count := map[string]int{}
+	for _, p := range s.Providers {
+		for _, m := range p.Models {
+			if m.Type == "chat" {
+				refs = append(refs, p.ID+"/"+m.ID)
+				count[m.ID]++
+			}
+		}
+	}
+	names := map[string]string{}
+	for _, ref := range refs {
+		p, m, _ := s.find(ref, "chat")
+		if names[ref] = m.ID; count[m.ID] > 1 {
+			names[ref] = p.Name + "/" + m.ID
+		}
+	}
+	return refs, names
+}
+
+// chatRef finds the chat model a name stands for: "providerID/modelID" as it is stored, a name from chatNames,
+// or a model's id alone (the first provider that has it).
+func (s *Setup) chatRef(name string) (string, bool) {
+	if _, _, ok := s.find(name, "chat"); ok {
+		return name, true
+	}
+	refs, names := s.chatNames()
+	for _, ref := range refs {
+		if strings.EqualFold(names[ref], name) {
+			return ref, true
+		}
+	}
+	for _, ref := range refs {
+		if _, id, _ := strings.Cut(ref, "/"); strings.EqualFold(id, name) {
+			return ref, true
+		}
+	}
+	return "", false
+}
+
+// pinModel checks the model chosen for a reminder and returns it as it is stored ("providerID/modelID"), with the
+// thinking level if that model has it. Empty means the agent's own model at the time the reminder is due.
+func (a *App) pinModel(name, effort string) (string, string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.EqualFold(name, "default") {
+		return "", "", nil
+	}
+	s := a.setup()
+	ref, ok := s.chatRef(name)
+	if !ok {
+		refs, names := s.chatNames()
+		var list []string
+		for _, r := range refs {
+			list = append(list, names[r])
+		}
+		return "", "", fmt.Errorf("there is no chat model named %q. The choices are: %s. Leave model out to use the agent's own model", name, strings.Join(list, ", "))
+	}
+	_, m, _ := s.find(ref, "chat")
+	if !has(effortsFor(m), effort) {
+		effort = ""
+	}
+	return ref, effort, nil
 }
 
 // defaultEfforts are the thinking levels offered for a chat model that has none marked in Settings, so a level

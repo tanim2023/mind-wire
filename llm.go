@@ -46,6 +46,8 @@ type Msg struct {
 	Parts      []any      `json:"-"` // when set (text + images), sent as the content instead of Content
 	file       string     // tool results: workspace path of the full output
 	short      bool       // already shortened by shrinkOld
+	view       int        // files in Parts that the agent asked to see with mw view (view.go)
+	sent       bool       // a model's server has taken this message, files included
 }
 
 func (m Msg) MarshalJSON() ([]byte, error) {

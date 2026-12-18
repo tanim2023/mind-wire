@@ -645,7 +645,7 @@ func (a *App) tgThinkMenu() (string, map[string]any) {
 
 func (a *App) tgTasksMenu() (string, map[string]any) {
 	const show = 8
-	list := a.q(`SELECT id, title, next_run, repeat_minutes, until, max_runs, fired, enabled FROM schedules ORDER BY enabled DESC, next_run LIMIT ?`, show)
+	list := a.q(`SELECT id, title, next_run, repeat_minutes, until, max_runs, fired, enabled, model FROM schedules ORDER BY enabled DESC, next_run LIMIT ?`, show)
 	if len(list) == 0 {
 		return "<b>Reminders</b>\nNone yet. Just ask me, for example: “remind me every weekday at 8 to check the weather”.", nil
 	}
@@ -658,6 +658,9 @@ func (a *App) tgTasksMenu() (string, map[string]any) {
 	for _, s := range list {
 		id := strconv.FormatInt(n(s["id"]), 10)
 		rhythm := repeatText(n(s["repeat_minutes"]), fmt.Sprint(s["until"]), n(s["max_runs"]), n(s["fired"]))
+		if m := a.scheduleModelName(fmt.Sprint(s["model"])); m != "" { // a reminder with its own model
+			rhythm += " · " + html.EscapeString(m)
+		}
 		toggle := tgKey{"⏸ Pause #" + id, "rp:" + id}
 		if n(s["enabled"]) == 1 {
 			fmt.Fprintf(&sb, "\n\n#%s <b>%s</b>\n⏰ %s · %s", id, html.EscapeString(clip(fmt.Sprint(s["title"]), 80)), localTime(fmt.Sprint(s["next_run"])), rhythm)

@@ -103,7 +103,74 @@ Measured on the development machine (a 16-thread desktop processor): one scan ov
 
 There is nothing to build, rebuild or repair: a new memory adds its bits to the block in RAM, and a start reads `ebits` from SQLite (128 bytes per memory, not 4 KB). A database from before the bits were kept gets them at its first start. Set `exact_search_max` to 0 to use compact mode always. The Health panel (row "Vector search") shows the mode and the RAM it takes.
 
-Earlier versions kept a copy of the graph in LadybugDB (`data/graph.lbug`). It is no longer used; the file and the `data/graph-ext` folder are deleted at the first start of this version. Nothing is lost with them: they were a copy of what SQLite holds.
+### Why LadybugDB was removed
+
+Until December 2026 the agent kept a second store beside SQLite: LadybugDB, an embedded graph database, in `data/graph.lbug`. SQLite was the record even then. LadybugDB held a copy of the memory graph, built from SQLite, and did two jobs with it: vector search through an HNSW index, and read-only Cypher queries for `query_graph` and `/api/graph/query`.
+
+It was removed because it cost more than those two jobs were worth:
+
+- **In most installations it did only one of its jobs.** The HNSW index was used from 20,000 memories on. Below that, search compared the vectors held in RAM, as it does now, so LadybugDB was kept up to date on every write and only ever answered Cypher queries.
+- **A crash inside it could not be caught.** It is C++ code called through cgo. A fault there ends the whole process, the agent with it, and Go cannot recover from it. That is why it was never trusted as the record, and why search avoided it below 20,000 memories.
+- **It had to be rebuilt after every unclean stop.** A marker file showed that the index had been open; if it was still there at the next start, the index was thrown away and built again from SQLite at about 70 memories a second: about 5 minutes for 20,000 memories, about 24 minutes for 100,000.
+- **Every memory write waited for it.** Adding one memory to the live index took about 50 ms, inside the call that saves the memory.
+- **Two stores had to be kept equal.** Each write to SQLite was followed by a copy to the index, and every start compared the two node by node and edge by edge to repair what a crash had left out. That was several hundred lines of code whose only purpose was to keep a copy in step.
+- **It made the build heavy.** It needed a C compiler and a download at build time, and on Windows three library files had to sit beside the program. Without it the agent is one program in pure Go that builds with `go build` on any system.
+
+What does its work now:
+
+| Job | Before | Now |
+|---|---|---|
+| Vector search in a large memory | HNSW index in LadybugDB | one bit per number in RAM picks the candidates, the full vectors from SQLite give the exact scores (see above) |
+| Questions about the shape of the graph | Cypher | one read-only SQL `SELECT` over `nodes` and `edges`; recursive queries cover paths (see below) |
+| A new memory | about 50 ms to add to the index | 128 bytes added to a block in RAM |
+| After an unclean stop | full rebuild | nothing to do: the bits are a column in SQLite |
+
+What was given up: Cypher, which states a path through a graph more briefly than recursive SQL does, and an index that finds neighbours without looking at every row. The scan that replaced it looks at every row, which is fast up to some millions of memories and too slow beyond; the plan for that size is the next section.
+
+One other library was looked at as a replacement, MemHop. It did not fit: it is a complete memory system with its own model of memory and its own calls to a language model, which is the work mind-wire does here, and it finds memories by keywords only, without vectors.
+
+At the first start of a version without LadybugDB, `data/graph.lbug` and the `data/graph-ext` folder are deleted. Nothing is lost with them: they were a copy of what SQLite holds. The skill "Query the memory graph with Cypher" is rewritten for SQL, with the old text kept in its history.
+
+### Planned: clustering for very large memories
+
+This section is a plan. None of it is built, and the numbers in it are estimates from arithmetic, not measurements.
+
+**The limit it is for.** Compact search compares the query's bits with the bits of every memory. Measured, that is about 5 ms per million memories on 16 threads and 14 ms on one. At ten million it would be about 50 to 140 ms for every search, and the bits would take 1.3 GB of RAM. Both grow in step with the number of memories. Clustering makes a search read a small part of the bits instead of all of them. It is not needed soon: at 100 new memories a day, a million memories takes 27 years. It is written down so that the way there is known and nothing built today has to be undone for it.
+
+**The idea.** Group the memories by where their vectors lie, and search only the groups nearest to the query. This is the method usually called an inverted file index (IVF).
+
+1. Choose centres: about the square root of the number of memories, so 1,000 centres for a million and 3,000 for ten million. They are found with k-means on a sample of 100,000 to 250,000 vectors read from SQLite.
+2. Give every memory the number of its nearest centre.
+3. For a search, compare the query with every centre (3,000 full vectors, about 12 MB in RAM, well under a millisecond), take the nearest 16 to 32 groups, and scan the bits of those groups only. That is about 1% of the rows at ten million.
+4. From there on nothing changes: the best candidates by bits are read in full from SQLite and scored exactly, and a memory that contains the words of the query is always scored.
+
+**What is stored.** One more column, `nodes.cluster`, and one small table, `clusters(id, centre, count)`. The vectors and the bits stay as they are, so no memory has to be embedded again, and a version that does not know the column still works by scanning everything.
+
+**In RAM.** The bits are kept group by group instead of in id order, so the scan of one group reads one stretch of RAM. Kind and status stay beside the bits, so a filter still costs nothing.
+
+**Keeping it right as memory grows.**
+
+- A new memory is given its nearest centre when it is written: a few thousand comparisons, under a millisecond.
+- The centres are found again in the background when the memory has doubled since the last time, or when one group has grown to several times the average size. Search uses the old groups until the new ones are complete, then switches in one step.
+- A change of the embedding model makes the centres worthless; they are found again after the re-embedding.
+- Until the first centres exist, and whenever they are missing, search scans everything, as it does now.
+
+**Where it can go wrong, and the answer to each.**
+
+| Risk | Answer |
+|---|---|
+| A memory near the border of two groups is missed | search several groups, not one; the number is a setting |
+| A filter leaves too few candidates, because a rare kind has few members in the groups searched | search more groups until there are enough; a kind with few members is scanned whole, which is cheap because it is small |
+| Results get worse without anyone noticing | before it is switched on, and after every new set of centres, a few hundred real queries are run both ways; it stays off unless it finds at least 99% of the true ten nearest that the full scan finds |
+| The groups become lopsided | split a group that is too large; find all centres again when it happens often |
+
+**Order of work.** Clustering comes last. Two smaller steps come before it and help at every size: holding kind, status and track record in arrays instead of Go maps (at millions of memories the maps take more RAM than the bits), and switching between exact and compact mode while running instead of only at start. Then the column and the table, the centres found in the background, the search over groups behind a setting `cluster_search_min` (0 means off), and the comparison against the full scan in the Health panel.
+
+**What was considered instead.**
+
+- *An HNSW index in pure Go.* Fast to search, but it needs links between vectors in RAM on top of the vectors, it is slow to write to, it handles deleted and changed memories badly, and it is one more structure that must be kept equal to SQLite. That is what was just removed.
+- *Product quantization.* Smaller than one bit per number, but it loses more, and it needs training of its own.
+- *One byte per number instead of one bit.* This is the step to take if a future embedding model does badly with single bits: 1 GB per million memories, with very little loss. It can be combined with clustering.
 
 ### Graph queries
 
@@ -141,7 +208,7 @@ The agent has six tools, and their definitions are sent with every model call:
 | `add_memory` | a list of nodes (name, description, optional summary, kind, optional meta) and/or connections (from, to, relation) |
 | `update_memory` | change nodes (with a reason; the old version is kept) and add or remove connections |
 | `search_history` | keyword search over the raw chat log (snippets with message ids); read one message whole with `message_id` (in pages, `from`), or the conversation around one with `around` (the messages just before and after it, each shortened) |
-| `reminder` | wake up later with a note: once, every N minutes until a date, or every N minutes a set number of times |
+| `reminder` | wake up later with a note: once, every N minutes until a date, or every N minutes a set number of times. With more than one chat model in Settings it can also name the model the reminder runs on |
 | `bash` | one shell in the workspace, for everything else. The agent can give a call a short `name` for its purpose ("website dev", "browser run"); the web chat and Telegram show that name instead of "bash" |
 
 **Skills replace all other tools.** A skill is a memory of kind `skill`: a proven way to do a task in the shell, with the exact commands and the pitfalls. The most relevant skills are placed in each fresh context, the agent can search for more, and mind-wire writes and improves them from what the agent actually did. A few starter skills are added on first start (send a file, run Python with `uv`, read and edit files with `mw`, fetch a web page, keep reusable scripts, transcribe audio). Reusable scripts live in `workspace/tools/` and are described by a skill.
@@ -155,8 +222,11 @@ The agent has six tools, and their definitions are sent with every model call:
 | `mw files [GLOB] [PATH]` | lists files, e.g. `mw files 'web/**/*.js'` |
 | `mw edit FILE` | changes part of a file. The change comes on standard input as one or more blocks: `<<<<<<< SEARCH`, the exact lines now in the file, `=======`, the new lines, `>>>>>>> REPLACE`. A SEARCH text must fit exactly one place (`--all` for every place); if it does not, the answer says why: found several times and at which lines, or from which line it stops fitting and what the file has there. Nothing is written unless every block fits |
 | `mw write FILE` | creates a file from standard input; an existing file is only overwritten with `--replace`, and never with empty input |
+| `mw view FILE...` | shows the agent a picture it made or found (a chart, a screenshot, a scanned page rendered to PNG), up to 4 at a time. Also PDF, audio and video files when the model reads those |
 
 A file is written through a temporary file beside it, so a failure never leaves half a file. Windows line ends are kept. Search and files skip `.git`, `node_modules`, `.venv`, `venv`, `__pycache__`, binary files and files over 2 MB. The command is the program itself (`mindwire tool read ...`); at every start a small script `data/bin/mw` is written and that folder is put first on the PATH of the agent's shell. You can use it yourself the same way. The code is in `filetools.go`.
+
+**Looking at files (`mw view`).** A command's output reaches the model as text, so a picture the agent renders itself would stay on disk unseen. `mw view page-1.png` asks the program to show it: the file is attached to a message that the model reads with its next turn, exactly as when the user attaches a file while the agent works. Pictures larger than 1568 pixels on a side are scaled down first (the agent is told, and can crop and view a part for small print). Every turn sends the conversation again, so shown files are costly: once more than 8 are in it the oldest are taken out until 4 are left, and they go first when the context fills up. If the model is not marked as reading images the command says so, and if its server refuses the picture the task goes on without it; in both cases the agent falls back to OCR.
 
 **Sending files.** The agent puts files in `workspace/outbox/`. After the run they are attached to the answer and moved to `workspace/sent/<run>/`.
 
@@ -244,11 +314,12 @@ The server listens on localhost by default and refuses requests from other websi
 
 **Models and files**
 - Several providers; a different model for the agent, mind-wire, embeddings and image generation; thinking levels; switch the agent's model from the chat bar.
+- The agent can look at pictures it makes or finds itself (`mw view`): charts, screenshots, pages of a scanned PDF.
 - Images, audio, video and PDFs go to models that read them; voice is transcribed locally for models that do not; unsupported images and video are rejected with a clear message.
 - Prices per million tokens for input, cached input and output, and the cost of every run.
 
 **Running it**
-- Reminders: once, repeating, until a date or a number of times, set in plain language or in the Tasks tab.
+- Reminders: once, repeating, until a date or a number of times, set in plain language or in the Tasks tab. A reminder runs on the agent's model at that time, or on a model of its own ("check this every hour with the small model", or the Model column in the Tasks tab). If that model is later removed from Settings the reminder still runs, on the agent's model, and says so.
 - Password sign-in, a health check of everything the agent depends on, daily backups.
 - Search and commands in one box (`Ctrl K`), light and dark themes.
 
@@ -294,7 +365,7 @@ Open http://127.0.0.1:8765. Everything is managed in Settings: providers, models
 | Tab | What it is for |
 |---|---|
 | **Chat** | The conversation. Above it: New conversation, the agent's model and thinking level, and the Memory panel switch. Under each answer: the tools that ran, the memories recalled, and links to its memory picture, the full run and the raw data. |
-| **Tasks** | Add, pause, run or delete reminders. |
+| **Tasks** | Add, pause, run or delete reminders, and choose the model and thinking level each one runs on. |
 | **Memory** | Search, read, edit and add memories and skills, as a list or as a graph. Each shows whether mind-wire has reviewed it. |
 | **Activity** | Overview: tokens and cost today, totals, charts. Runs: every prompt and mind-wire wake-up, step by step. Live: what the agent and mind-wire are doing now. |
 | **Raw** | Exactly what one run sent to the model and got back: the system message, the tool definitions, the messages, the model's thinking, every tool call and result. Readable, or as the raw JSON, with copy buttons. |
@@ -496,6 +567,7 @@ About 11,200 lines of Go in one package, with one dependency: `modernc.org/sqlit
 | `build.sh` | builds into the app folder `mindwire/` and packs `dist/mindwire-<system>.zip` |
 | `tools.go` | the agent's six tools and mind-wire's own, starter skills, the outbox, re-embedding |
 | `filetools.go` | the built-in `mw` command: read, search, list, edit and write files; the script that puts it in the agent's shell; its skill |
+| `view.go` | `mw view`: showing the agent a picture or other file it asks to see, scaling it down, dropping old ones; its skill |
 | `kinds.go` | the kinds of memory: the approved list, kinds the agent proposed, mind-wire's decision on them |
 | `memlist.go` | memory listed a page at a time, and the audit of what in the graph looks out of order |
 | `terminals.go` | the shell commands the agent has running, in front and in the background: limits, logs, stopping |
@@ -582,7 +654,7 @@ SQL from a model or from `GET /api/graph/query?q=` passes `checkSQL` in `query.g
 
 - One agent run at a time; further prompts queue.
 - A run interrupted by a restart is marked `interrupted` and is not resumed.
-- Compact vector search is measured, not proven at scale: the scan was timed on a million made-up vectors, and its accuracy checked on a few hundred real ones. Past about ten million memories a scan of every row becomes slow, and the vectors would need to be grouped so that only part is scanned.
+- Compact vector search is measured, not proven at scale: the scan was timed on a million made-up vectors, and its accuracy checked on a few hundred real ones. Past about ten million memories a scan of every row becomes slow, and the vectors need to be grouped so that only part is scanned: see "Planned: clustering for very large memories".
 - The mode (exact or compact) is chosen at start. A memory that grows past `exact_search_max` while running keeps the full vectors in RAM until the next start.
 - Kind, status and track record of every node are held in RAM in Go maps, which take more RAM per node than the bits do, and keyword search is SQLite FTS5.
 - The graph view draws the 500 most recently changed memories and the connections among them; the list and search reach all of them. The page fetches the graph only while it is on screen.

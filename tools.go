@@ -197,11 +197,32 @@ func (a *App) schemas(names []string) []json.RawMessage {
 	var out []json.RawMessage
 	for _, n := range names {
 		t := a.tools[n]
+		params := t.Params
+		if n == "reminder" {
+			params = a.reminderParams(params)
+		}
 		b, _ := json.Marshal(map[string]any{"type": "function", "function": map[string]any{
-			"name": t.Name, "description": t.Desc, "parameters": json.RawMessage(t.Params)}})
+			"name": t.Name, "description": t.Desc, "parameters": json.RawMessage(params)}})
 		out = append(out, b)
 	}
 	return out
+}
+
+// reminderParams adds the "model" parameter to the reminder tool when there is more than one chat model in
+// Settings to choose from. With one model there is nothing to choose, and the schema stays as short as it was.
+func (a *App) reminderParams(params string) string {
+	s := a.setup()
+	refs, names := s.chatNames()
+	if len(refs) < 2 {
+		return params
+	}
+	list := make([]string, len(refs))
+	for i, r := range refs {
+		list[i] = names[r]
+	}
+	b, _ := json.Marshal(map[string]any{"type": "string", "enum": list,
+		"description": "only when the user asks for a particular model for this reminder; leave out and it runs on whichever model the agent has at that time"})
+	return strings.Replace(params, `,"id":{`, `,"model":`+string(b)+`,"id":{`, 1)
 }
 
 // toolCanon is a tool's real name: models sometimes call a tool by another common name (shell for bash).
@@ -351,13 +372,21 @@ func (a *App) initTools() {
 					}
 				}
 				id, err := a.addSchedule(Schedule{Title: sArg(args, "title"), Note: first(args, "note", "prompt"), At: at,
-					RepeatMin: iArg(args, "repeat_minutes", 0), Until: until, Times: iArg(args, "times", 0), By: r.By})
+					RepeatMin: iArg(args, "repeat_minutes", 0), Until: until, Times: iArg(args, "times", 0), By: r.By, Model: sArg(args, "model")})
 				if err != nil {
 					return "", err
 				}
-				return fmt.Sprintf("reminder #%d set, first wake-up %s", id, at.Format("Mon 2006-01-02 15:04 MST")), nil
+				on := ""
+				if sArg(args, "model") != "" { // say what became of the wish: its own model, or the agent's (see addSchedule)
+					var ref string
+					a.db.QueryRow(`SELECT model FROM schedules WHERE id=?`, id).Scan(&ref)
+					if on = ", on the model " + a.scheduleModelName(ref); ref == "" {
+						on = ", on the agent's own model (whichever the user has chosen for the agent at that time)"
+					}
+				}
+				return fmt.Sprintf("reminder #%d set, first wake-up %s%s", id, at.Format("Mon 2006-01-02 15:04 MST"), on), nil
 			case "list":
-				rows := a.q(`SELECT id, title, prompt, next_run, repeat_minutes, until, max_runs, fired, enabled FROM schedules ORDER BY enabled DESC, next_run LIMIT 50`)
+				rows := a.q(`SELECT id, title, prompt, next_run, repeat_minutes, until, max_runs, fired, enabled, model FROM schedules ORDER BY enabled DESC, next_run LIMIT 50`)
 				if len(rows) == 0 {
 					return "no reminders", nil
 				}
@@ -367,8 +396,12 @@ func (a *App) initTools() {
 					if s["enabled"].(int64) == 0 {
 						st = "finished/off"
 					}
-					fmt.Fprintf(&sb, "#%v [%s] %v, next %s, %s\n   note: %s\n", s["id"], st, s["title"], localTime(fmt.Sprint(s["next_run"])),
-						repeatText(s["repeat_minutes"].(int64), fmt.Sprint(s["until"]), s["max_runs"].(int64), s["fired"].(int64)), clip(fmt.Sprint(s["prompt"]), 200))
+					on := ""
+					if m := a.scheduleModelName(fmt.Sprint(s["model"])); m != "" {
+						on = ", model " + m
+					}
+					fmt.Fprintf(&sb, "#%v [%s] %v, next %s, %s%s\n   note: %s\n", s["id"], st, s["title"], localTime(fmt.Sprint(s["next_run"])),
+						repeatText(s["repeat_minutes"].(int64), fmt.Sprint(s["until"]), s["max_runs"].(int64), s["fired"].(int64)), on, clip(fmt.Sprint(s["prompt"]), 200))
 				}
 				return sb.String(), nil
 			case "cancel", "delete", "remove":
@@ -659,6 +692,7 @@ var starterSkills = [][2]string{
 	{"Send a file to the user", "Put the file in the outbox/ folder of the workspace: `mkdir -p outbox && cp chart.png outbox/`. Everything in outbox/ is delivered with your answer (shown in the web chat, sent on Telegram) and then moved to sent/. Works for images, audio, video, PDFs and any document, up to 50 MB each."},
 	{"Run Python code", "One-off: `uv run python -c \"print(1+1)\"`, with packages: `uv run --with requests --with pandas python script.py`. For a script you keep, declare dependencies inline (PEP 723) at the top:\n# /// script\n# dependencies = [\"requests\"]\n# ///\nand run `uv run script.py`; uv builds the environment by itself. Plain `python` may lack packages, so prefer uv."},
 	{mwSkillTitle, mwSkillBody},
+	{viewSkillTitle, viewSkillBody},
 	{"Fetch a web page or call an API", "`curl -sL --max-time 30 URL` for pages; add `-H 'Accept: application/json'` for APIs and pipe JSON into `python -c` or `jq` to pick fields. Save big pages to a file in .tmp/ and grep them instead of printing everything. Pages that need JavaScript return an empty shell with curl: use Playwright through `uv run --with playwright` for those."},
 	{"Keep reusable scripts as tools", "When a task will come back, save the script under tools/ in the workspace (e.g. tools/fx_rate.py, arguments on the command line, result on stdout), test it, then store a skill memory naming the script, what it does and the exact command. Check tools/ and your skills before writing a new script."},
 	{"Transcribe an audio or video file", "Voice messages from the user arrive already transcribed. For any other file: `echo '{\"path\":\"FULL_PATH_TO_FILE\"}' | uv run \"$MW_DATA/transcribe.py\"` and read the JSON between <<<T>>> and <<<E>>> in the output. The first run downloads the speech model."},
@@ -666,6 +700,7 @@ var starterSkills = [][2]string{
 
 // seedSkills gives a new database its starter skills, once.
 func (a *App) seedSkills() {
+	defer a.viewSkill() // and one from before mw view
 	defer a.fileSkill() // a database from before the mw command gets its skill
 	if a.setting("skills_v1", "") == "1" {
 		return

@@ -111,6 +111,7 @@ ACTING
 - bash is your one tool for acting: files, Python, the web, anything installed on the machine.
 - Skills are memories of kind "skill": proven ways to do a task in the shell. Follow a recalled skill before inventing a new way, and search_memory with kind "skill" when none was recalled. When you work out a reliable way to do something new, save it as a skill (name = the task, description = the exact commands and the pitfalls).
 - To send the user a file (image, photo, chart, PDF, audio, video, any document), put it in the outbox/ folder of the workspace: everything there is delivered with your answer, on whatever channel the user is writing from (web chat, Telegram, a reminder). This is the ONLY way to send a file and it needs no bot token, chat id, API or credentials from you or from the user: the delivery is done for you. So when asked to "send me" something, make the file, put it in outbox/ and say what you sent. Files the user attaches are saved in the workspace and their paths are given in the prompt.
+- A command's output reaches you as text only. To look at a picture yourself (a chart you made, a screenshot, a scanned page rendered to an image), run mw view FILE in the shell: the picture is shown to you with your next turn.
 - Long tool output is cut, and older output is shortened as the task goes on. The full text is always saved in a file whose path is shown: read the part you need with grep, head or sed instead of running the command again.
 - When a command fails, read the error, fix the cause and retry; do not repeat the same failing call.
 
@@ -214,7 +215,11 @@ func (a *App) saveMsg(r *Run, role, content string, o msgOpt) int64 {
 }
 
 func (a *App) startRun(channel, prompt, by string, atts ...int64) *Run {
-	u := a.use(by) // "agent" or "mindwire"
+	return a.startRunOn(a.use(by), channel, prompt, by, atts...) // "agent" or "mindwire"
+}
+
+// startRunOn starts a run on a given model: a reminder may have its own.
+func (a *App) startRunOn(u Use, channel, prompt, by string, atts ...int64) *Run {
 	model := u.Model
 	r := &Run{Channel: channel, By: by, Model: model, Use: u, start: time.Now(), doneCh: make(chan struct{}), tgChats: map[int64]bool{}, voiceTo: map[int64]bool{}}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -299,7 +304,12 @@ func (a *App) finishRun(r *Run, answer string, err error) {
 
 // Handle runs one user prompt to completion.
 func (a *App) Handle(channel, prompt string, atts ...int64) (string, int64, error) {
-	r := a.startRun(channel, prompt, "agent", atts...)
+	return a.HandleOn(a.use("agent"), channel, prompt, atts...)
+}
+
+// HandleOn runs one prompt to completion on a given model.
+func (a *App) HandleOn(u Use, channel, prompt string, atts ...int64) (string, int64, error) {
+	r := a.startRunOn(u, channel, prompt, "agent", atts...)
 	ans, err := a.execRun(r, prompt)
 	return ans, r.ID, err
 }
@@ -858,7 +868,8 @@ func (a *App) loop(r *Run, msgs []Msg, allowed []string, maxSteps int) (string, 
 				}
 			}
 		}
-		msgs = append(msgs, r.takeInbox()...) // what the user said while the last turn was running
+		msgs = append(msgs, r.takeInbox()...) // what the user said while the last turn was running, and files the agent asked to see
+		dropOldViews(msgs)
 		r.emit(a, Event{"type": "step", "n": step, "of": maxSteps})
 		res, err := a.llm.Chat(ctx, r.Use, msgs, tools, onPiece)
 		cutOff := false
@@ -874,12 +885,18 @@ func (a *App) loop(r *Run, msgs []Msg, allowed []string, maxSteps int) (string, 
 		}
 		if err != nil && step == 0 && ctx.Err() == nil && msgs[len(msgs)-1].Parts != nil {
 			// the model did not take the attached files after all: retry with text only (they are still in the workspace)
-			msgs[len(msgs)-1].Parts = nil
+			msgs[len(msgs)-1].Parts, msgs[len(msgs)-1].view = nil, 0
 			msgs[len(msgs)-1].Content += "\n[Note: this model could not be given the attached files directly; work on them with bash if needed.]"
+			res, err = a.llm.Chat(ctx, r.Use, msgs, tools, onPiece)
+		}
+		if ctx.Err() == nil && refusedViews(msgs, err) { // the server did not take a file shown with mw view: go on without it
 			res, err = a.llm.Chat(ctx, r.Use, msgs, tools, onPiece)
 		}
 		if err != nil {
 			return "", err
+		}
+		for i := range msgs {
+			msgs[i].sent = true
 		}
 		r.LLMCalls++
 		r.PromptTok += res.Usage.PromptTokens
@@ -1040,6 +1057,11 @@ func shrinkOld(msgs []Msg, need int) {
 	}
 	for i := 1; i < cut && need > 0; i++ {
 		m := &msgs[i]
+		if m.view > 0 { // a picture costs far more than the text around it
+			need -= m.view * viewTokens
+			dropView(m, viewDropped)
+			continue
+		}
 		if m.short {
 			continue
 		}

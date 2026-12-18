@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS schedules(
   id INTEGER PRIMARY KEY, title TEXT, prompt TEXT, next_run TEXT, repeat_minutes INTEGER DEFAULT 0,
   enabled INTEGER DEFAULT 1, last_run TEXT DEFAULT '', last_run_id INTEGER DEFAULT 0, runs INTEGER DEFAULT 0,
   created_by TEXT DEFAULT 'agent', created_at TEXT,
-  state TEXT DEFAULT '', attempts INTEGER DEFAULT 0, until TEXT DEFAULT '', max_runs INTEGER DEFAULT 0, fired INTEGER DEFAULT 0);
+  state TEXT DEFAULT '', attempts INTEGER DEFAULT 0, until TEXT DEFAULT '', max_runs INTEGER DEFAULT 0, fired INTEGER DEFAULT 0,
+  model TEXT DEFAULT '', effort TEXT DEFAULT '');
 
 CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(title, body, content='nodes', content_rowid='id');
 CREATE TRIGGER IF NOT EXISTS nodes_ai AFTER INSERT ON nodes BEGIN
@@ -93,6 +94,9 @@ func openDB(path string) *sql.DB {
 	db.Exec(`ALTER TABLE node_history ADD COLUMN summary TEXT DEFAULT ''`)
 	// one bit per number of the embedding, for vector search over a large memory (vectors.go)
 	db.Exec(`ALTER TABLE nodes ADD COLUMN ebits BLOB`)
+	// a reminder may have its own model ("providerID/modelID") and thinking level; empty = the agent's when it is due
+	db.Exec(`ALTER TABLE schedules ADD COLUMN model TEXT DEFAULT ''`)
+	db.Exec(`ALTER TABLE schedules ADD COLUMN effort TEXT DEFAULT ''`)
 	// conversations were not recorded at first: the newest start of each channel is known from its setting
 	db.Exec(`INSERT INTO conversations(channel, after_msg, at)
 		SELECT substr(key, 7), CAST(value AS INTEGER), COALESCE((SELECT created_at FROM messages WHERE id=CAST(value AS INTEGER)), '')

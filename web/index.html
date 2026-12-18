@@ -253,6 +253,14 @@
       <label class="small muted">Stop after <input type="number" min="1" placeholder="no limit" x-model="sched.times" style="width:100px"> times</label>
       <label class="small muted">or after <input type="datetime-local" x-model="sched.until"></label>
     </div>
+    <div class="row" style="margin-top:8px" x-show="modelsOf('chat').length > 1">
+      <label class="small muted">Model <select x-model="sched.model" @change="sched.effort=''" title="The model this reminder runs on">
+        <option value="">The agent's model at that time</option>
+        <template x-for="m in modelsOf('chat')" :key="m.ref"><option :value="m.ref" x-text="m.label"></option></template></select></label>
+      <label class="small muted" x-show="sched.model && effortsOf(sched.model).length">Thinking <select x-model="sched.effort">
+        <option value="">default</option>
+        <template x-for="e in effortsOf(sched.model)" :key="e"><option :value="e" x-text="e"></option></template></select></label>
+    </div>
     <textarea rows="2" style="margin-top:8px" placeholder="Note for the agent: what to check and what to do. e.g. Check the EUR to BDT rate and tell me if it is above 130." x-model="sched.prompt"></textarea>
     <div style="margin-top:8px"><button class="btn" @click="addSchedule()" :disabled="!sched.prompt.trim() || !sched.run_at">Add reminder</button></div>
   </div>
@@ -260,12 +268,22 @@
     <h2>Reminders</h2>
     <p class="muted" x-show="!schedules.length">No reminders yet. Add one above, or ask the agent: "remind me on Friday at 5 to…"</p>
     <div class="overflow"><table x-show="schedules.length">
-      <tr><th>Task</th><th>Next run</th><th>Repeats</th><th class="n">Times run</th><th>Last run</th><th>By</th><th></th></tr>
+      <tr><th>Task</th><th>Next run</th><th>Repeats</th><th>Model</th><th class="n">Times run</th><th>Last run</th><th>By</th><th></th></tr>
       <template x-for="s in schedules" :key="s.id"><tr>
         <td><b x-text="s.title"></b> <span class="tag" x-show="!s.enabled" x-text="(s.max_runs && s.fired >= s.max_runs) || (s.until && new Date(s.until) < new Date()) || (!s.repeat_minutes && s.runs) ? 'finished' : (s.repeat_minutes ? 'paused' : 'off')"></span>
           <div class="small muted" x-text="s.prompt.slice(0,200)"></div></td>
         <td class="small" style="white-space:nowrap"><span x-text="s.enabled ? ago(s.next_run) : '–'"></span><div class="muted" x-show="s.enabled" x-text="when(s.next_run)"></div></td>
         <td class="small" x-text="repeatText(s.repeat_minutes) + limits(s)"></td>
+        <td class="small">
+          <select class="mini" aria-label="Model for this reminder" title="The model this reminder runs on" @change="schedModel(s, $event.target.value, '')">
+            <option value="" :selected="!s.model">agent's model</option>
+            <template x-for="m in modelsOf('chat')" :key="m.ref"><option :value="m.ref" x-text="m.label" :selected="m.ref===s.model"></option></template>
+            <template x-if="schedModelGone(s)"><option :value="s.model" selected x-text="s.model.slice(s.model.indexOf('/') + 1) + ' (removed)'"></option></template></select>
+          <select class="mini" aria-label="Thinking level for this reminder" title="Thinking level" x-show="s.model && effortsOf(s.model).length" @change="schedModel(s, s.model, $event.target.value)">
+            <option value="" :selected="!s.effort">thinking: default</option>
+            <template x-for="e in (s.model ? effortsOf(s.model) : [])" :key="e"><option :value="e" x-text="'thinking: ' + e" :selected="e===s.effort"></option></template></select>
+          <div class="muted" x-show="schedModelGone(s)">No longer in Settings: runs on the agent's model.</div>
+        </td>
         <td class="n" x-text="s.runs"></td>
         <td class="small"><a href="#" x-show="s.last_run_id" @click.prevent="openRun(s.last_run_id)" x-text="when(s.last_run)"></a></td>
         <td class="small muted" x-text="s.created_by==='user' ? 'you' : s.created_by"></td>
